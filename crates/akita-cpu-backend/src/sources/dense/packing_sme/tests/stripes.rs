@@ -187,3 +187,65 @@ fn fixed_packing_stripes_match_scalar_products_and_zero_suffix() {
         .is_err());
     assert!(PackingStripes::new(&rings[..rings.len() - 1], POSITIONS).is_none());
 }
+
+#[cfg(all(akita_packing_sme, feature = "parallel"))]
+#[test]
+fn contractions_that_arrive_during_the_transpose_finish() {
+    if !available() {
+        return;
+    }
+    crate::cache::tests::watchdog(std::time::Duration::from_secs(60), || {
+        const VARS: usize = 21;
+        const POSITIONS: usize = 64;
+        let geometry = SubringCoefficientPackingGeometry::try_new(2, RING_D, 128).unwrap();
+        let point = (0..VARS as u64)
+            .map(|j| E::new(F::from_u64(Q - 5 - j), F::from_u64(7 * j + 19)))
+            .collect::<Vec<_>>();
+        let point = PreparedSubringCoefficientPackingPoint::new(
+            geometry,
+            BasisMode::Lagrange,
+            1024,
+            POSITIONS,
+            VARS,
+            &point,
+        )
+        .unwrap();
+        let tables = SubringCoefficientPackingTables::new(point).unwrap();
+        let weights = FusedPackingWeights::new(&tables).unwrap();
+        let rings = (0..16 * POSITIONS as u64)
+            .map(|ring| {
+                CyclotomicRing::from_coefficients(std::array::from_fn(|i| {
+                    F::from_u64(ring * 131 + i as u64)
+                }))
+            })
+            .collect::<Vec<CyclotomicRing<F, RING_D>>>();
+        let source: Vec<F> = rings
+            .iter()
+            .flat_map(|ring| ring.coefficients().iter().copied())
+            .collect();
+        let contract = |cache: &PackingStripes| {
+            cache
+                .contract::<F, E, RING_D>(VARS, &source, &weights, None)
+                .unwrap()
+                .unwrap()
+        };
+        let expected = contract(&PackingStripes::new(&rings, POSITIONS).unwrap());
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        for round in 0..500 {
+            let cache = PackingStripes::new(&rings, POSITIONS).unwrap();
+            std::thread::scope(|scope| {
+                for caller in 0..8 {
+                    let (cache, contract, expected, pool) = (&cache, &contract, &expected, &pool);
+                    scope.spawn(move || {
+                        let delay = caller * (round % 100) * 5;
+                        std::thread::sleep(std::time::Duration::from_micros(delay));
+                        assert_eq!(&pool.install(|| contract(cache)), expected);
+                    });
+                }
+            });
+        }
+    });
+}

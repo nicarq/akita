@@ -1,3 +1,5 @@
+#[cfg(akita_packing_sme)]
+use std::sync::Mutex;
 use std::sync::OnceLock;
 
 use akita_algebra::CyclotomicRing;
@@ -71,6 +73,8 @@ pub(super) struct PackingStripes {
     source_words: usize,
     #[cfg(akita_packing_sme)]
     words: OnceLock<Option<Vec<u64>>>,
+    #[cfg(akita_packing_sme)]
+    transposing: Mutex<()>,
     #[cfg(akita_fold_metal)]
     metal: OnceLock<Option<PackingKey>>,
 }
@@ -119,6 +123,8 @@ impl PackingStripes {
             source_words: len,
             #[cfg(akita_packing_sme)]
             words: OnceLock::new(),
+            #[cfg(akita_packing_sme)]
+            transposing: Mutex::new(()),
             #[cfg(akita_fold_metal)]
             metal: OnceLock::new(),
         })
@@ -369,8 +375,16 @@ impl PackingStripes {
             let (words, raw_kernel): (&[u64], BlockKernel) = if stream {
                 (&[], pgl_akita_packing_sme2_source)
             } else {
-                let Some(words) = self.words.get_or_init(|| self.transpose(raw)).as_ref() else {
-                    return Ok(None);
+                // A pool worker can take another contraction while it transposes. That one
+                // reads `raw`, because waiting here would block the transpose it waits for.
+                let transposed = self.words.get().or_else(|| {
+                    let _transposing = self.transposing.try_lock().ok()?;
+                    Some(self.words.get_or_init(|| self.transpose(raw)))
+                });
+                let words: &[u64] = match transposed {
+                    Some(Some(words)) => words,
+                    Some(None) => return Ok(None),
+                    None => &[],
                 };
                 (words, pgl_akita_packing_sme_source)
             };
@@ -418,7 +432,8 @@ fn retained_row_output_replaces_every_previous_challenge(){
         if i%3==0 {Q-1} else {(i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)%Q}
     }).collect::<Vec<_>>());
     let key=PackingStripes{positions:64,source_words:source.len(),metal:Default::default(),
-        #[cfg(akita_packing_sme)] words:Default::default()};
+        #[cfg(akita_packing_sme)] words:Default::default(),
+        #[cfg(akita_packing_sme)] transposing:Default::default()};
     let mut output=vec![[u64::MAX;2];cells];
     for seed in [7u64,0xa195_48b2_d2c3]{
         let weights=core::array::from_fn::<_,17,_>(|i|[seed.wrapping_mul(i as u64+1)%Q,Q-1-i as u64]);
