@@ -1,6 +1,8 @@
 use super::{available, PackingStripes, OUTPUT, Q, RING_D, STRIDE};
 use crate::arithmetic::coefficient_packing::FusedPackingWeights;
 use akita_algebra::CyclotomicRing;
+#[cfg(akita_fold_metal)]
+use akita_error::AkitaError;
 use akita_params::{BasisMode, SubringCoefficientPackingGeometry};
 use akita_types::{PreparedSubringCoefficientPackingPoint, SubringCoefficientPackingTables};
 use jolt_field::{Ext2, ExtField, Prime64Offset59, Ring};
@@ -147,14 +149,19 @@ fn fixed_packing_stripes_match_scalar_products_and_zero_suffix() {
                 .to_vec(),
         );
         let poly = crate::DensePoly::from_shared_canonical_u64_prefix(VARS, words.clone()).unwrap();
-        let gpu_result = gpu_cache
-            .contract::<F, E, RING_D>(VARS, poly.field_coeffs(), &weights, Some(&words))
-            .unwrap();
-        assert_eq!(gpu_result, Some(expected));
-        let handle = gpu_cache.metal.get().unwrap().as_ref().unwrap().handle;
+        let contract = || {
+            gpu_cache.contract::<F, E, RING_D>(VARS, poly.field_coeffs(), &weights, Some(&words))
+        };
+        let failed = crate::metal::fault::during("coefficient packing", contract);
+        assert!(matches!(failed, Err(AkitaError::Device(_))));
+        assert_eq!(contract().unwrap(), Some(expected));
+        let handle = gpu_cache.metal.get().unwrap().handle;
         let owners = std::sync::Arc::strong_count(&words);
         let row_weights: [[u64; 2]; 8] = std::array::from_fn(|r| [Q - 1 - r as u64, r as u64 + 7]);
-        let output = gpu_cache.weighted_rows(&words, &row_weights).unwrap();
+        let mut output = vec![[0; 2]; words.len() / row_weights.len()];
+        assert!(gpu_cache
+            .weighted_rows_into(&words, &row_weights, &mut output)
+            .unwrap());
         for (i, actual) in output.iter().enumerate() {
             let mut expected = [0u128; 2];
             for (row, weight) in words.chunks_exact(output.len()).zip(row_weights) {
@@ -165,18 +172,12 @@ fn fixed_packing_stripes_match_scalar_products_and_zero_suffix() {
             }
             assert_eq!(*actual, expected.map(|x| x as u64));
         }
-        assert_eq!(
-            gpu_cache.metal.get().unwrap().as_ref().unwrap().handle,
-            handle
-        );
+        assert_eq!(gpu_cache.metal.get().unwrap().handle, handle);
         assert_eq!(std::sync::Arc::strong_count(&words), owners);
-        assert!(gpu_cache
-            .weighted_rows(&std::sync::Arc::new((*words).clone()), &row_weights)
-            .is_none());
-        assert!(
-            gpu_cache.metal.get().is_some_and(Option::is_some),
-            "expected a resident Metal key"
-        );
+        let other = std::sync::Arc::new((*words).clone());
+        assert!(!gpu_cache
+            .weighted_rows_into(&other, &row_weights, &mut output)
+            .unwrap());
     }
     assert!(cache
         .contract::<F, E, RING_D>(VARS, &source[..source.len() - 1], &weights, None)

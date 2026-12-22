@@ -118,7 +118,11 @@ impl<F: Field, E> CpuBackend<F, E> {
         Self::with_ring_switch_cache_limit(expanded, Self::DEFAULT_MAX_CACHED_RING_SWITCH_ELEMENTS)
     }
 
-    pub fn with_metal_kernels(&self) -> Self {
+    /// This backend with its GPU kernels on.
+    ///
+    /// The shape of an operation decides whether a kernel serves it. An
+    /// operation whose kernel does not finish returns [`AkitaError::Device`].
+    pub fn with_metal_kernels(&self, _opened: crate::MetalKernels) -> Self {
         Self {
             identity: self.identity.clone(),
             prepared: self.prepared.clone(),

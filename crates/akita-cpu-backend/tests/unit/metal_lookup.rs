@@ -1,4 +1,6 @@
 use super::{run, workspace_fits, LookupShape};
+use crate::metal::fault;
+use akita_error::AkitaError;
 use akita_params::FlatMatrix;
 use akita_types::ntt_cache::{prepare_ntt_cache, NttCacheMode};
 use jolt_field::{Prime64Offset59 as F, Ring};
@@ -47,8 +49,13 @@ fn mixed_lookup_matches_cpu_for_partial_odd_and_empty_ranges() {
         live_cells: 13827,
         primes: view.params.primes.map(|q| [q.p, q.pinv, q.mont, q.montsq]),
     };
-    let got = run::<F, D>(view, &shape, &codes.0, &lookup, &ranges)
-        .expect("mixed Metal lookup dispatched");
+    let commit = || {
+        let view = cache.i32_limb_view().unwrap();
+        run::<F, D>(view, &shape, &codes.0, &lookup, &ranges)
+    };
+    let failed = fault::during("lookup commitment", commit);
+    assert!(matches!(failed, Err(AkitaError::Device(_))), "{failed:?}");
+    let got = commit().unwrap();
     for ([start, length], rows) in ranges.into_iter().zip(got) {
         let rhs = (0..WIDTH)
             .map(|col| {

@@ -1,4 +1,5 @@
 use super::CpuPreparedSetup;
+use crate::metal::{completed, shader};
 use crate::{opaque::CommitInnerPlan, FieldRunPoly};
 use akita_algebra::ring::cyclotomic::BalancedDecomposePow2Params;
 use akita_algebra::{CyclotomicCrtNtt, CyclotomicRing, MontCoeff};
@@ -6,7 +7,11 @@ use akita_error::AkitaError;
 use akita_types::{ntt_cache::PreparedI32LimbView, NttCacheKey, NttTransformDomain};
 use jolt_field::solinas::parallel::*;
 use jolt_field::{CanonicalEncoding, Field};
-use std::{ffi::c_char, ops::Range, sync::Mutex};
+use std::{
+    ffi::c_char,
+    ops::Range,
+    sync::{Mutex, PoisonError},
+};
 
 #[repr(C)]
 struct LookupShape {
@@ -93,10 +98,6 @@ pub(super) fn commit<F: Field + CanonicalEncoding, const D: usize>(
     if !workspace_fits::<D>(ranges.len(), width, cells, workers) {
         return Ok(None);
     }
-    static IN_USE: Mutex<()> = Mutex::new(());
-    let Ok(_guard) = IN_USE.try_lock() else {
-        return Ok(None);
-    };
     let key = NttCacheKey::from_matrix_shape(
         D,
         3,
@@ -107,41 +108,42 @@ pub(super) fn commit<F: Field + CanonicalEncoding, const D: usize>(
         },
     )?;
     prepared.with_shared_ntt::<D, _>(key, |cache| {
-        Ok(cache
+        let Some(view) = cache
             .i32_limb_view()
             .filter(|v| v.limbs == 3 && v.width == width)
-            .and_then(|view| {
-                let mut input = Vec::with_capacity(ranges.len());
-                for r in ranges {
-                    if r.len() > width / 5 || r.end > u32::MAX as usize / D {
-                        return None;
-                    }
-                    input.push([r.start as u32, r.len() as u32]);
-                }
-                let table_len = columns.tables[0].len();
-                let params = BalancedDecomposePow2Params::new(5, 13);
-                let mut lookup = vec![[0i16; 5]; cells];
-                for (col, table) in columns.tables.iter().enumerate() {
-                    for &code in columns.used {
-                        let i = usize::from(code);
-                        let mut planes = [[0i16; 1]; 5];
-                        CyclotomicRing::from_coefficients([table[i]])
-                            .balanced_decompose_pow2_i16_into(&mut planes, &params);
-                        lookup[col * table_len + i] = planes.map(|[d]| d);
-                    }
-                }
-                let shape = LookupShape {
-                    blocks: input.len() as u32,
-                    cols: width as u32,
-                    chunk: 256,
-                    table_len: table_len as u32,
-                    column_width: columns.width as u32,
-                    code_count: columns.codes.len() as u32,
-                    live_cells: columns.end as u32,
-                    primes: view.params.primes.map(|q| [q.p, q.pinv, q.mont, q.montsq]),
-                };
-                run(view, &shape, columns.codes, &lookup, &input)
-            }))
+        else {
+            return Ok(None);
+        };
+        let mut input = Vec::with_capacity(ranges.len());
+        for r in ranges {
+            if r.len() > width / 5 || r.end > u32::MAX as usize / D {
+                return Ok(None);
+            }
+            input.push([r.start as u32, r.len() as u32]);
+        }
+        let table_len = columns.tables[0].len();
+        let params = BalancedDecomposePow2Params::new(5, 13);
+        let mut lookup = vec![[0i16; 5]; cells];
+        for (col, table) in columns.tables.iter().enumerate() {
+            for &code in columns.used {
+                let i = usize::from(code);
+                let mut planes = [[0i16; 1]; 5];
+                CyclotomicRing::from_coefficients([table[i]])
+                    .balanced_decompose_pow2_i16_into(&mut planes, &params);
+                lookup[col * table_len + i] = planes.map(|[d]| d);
+            }
+        }
+        let shape = LookupShape {
+            blocks: input.len() as u32,
+            cols: width as u32,
+            chunk: 256,
+            table_len: table_len as u32,
+            column_width: columns.width as u32,
+            code_count: columns.codes.len() as u32,
+            live_cells: columns.end as u32,
+            primes: view.params.primes.map(|q| [q.p, q.pinv, q.mont, q.montsq]),
+        };
+        run(view, &shape, columns.codes, &lookup, &input).map(Some)
     })
 }
 
@@ -151,7 +153,7 @@ fn run<F: Field + CanonicalEncoding, const D: usize>(
     codes: &[u16],
     lookup: &[[i16; 5]],
     ranges: &[[u32; 2]],
-) -> Option<Vec<Vec<CyclotomicRing<F, D>>>> {
+) -> Result<Vec<Vec<CyclotomicRing<F, D>>>, AkitaError> {
     let mut twiddles = Vec::with_capacity(4 * D);
     for (q, tw) in view.params.primes.iter().zip(&view.params.twiddles) {
         let [fwd, _, psi, _] = tw.negacyclic_tables();
@@ -161,13 +163,17 @@ fn run<F: Field + CanonicalEncoding, const D: usize>(
                 .map(|&v| q.mul(v, MontCoeff::from_raw(q.montsq)).raw()),
         );
     }
-    let matrix = view.spectra.get(..9 * view.width)?;
+    let matrix = view.spectra.get(..9 * view.width).ok_or_else(|| {
+        AkitaError::Internal("lookup commitment matrix is shorter than its shape".into())
+    })?;
     let mut output = vec![CyclotomicCrtNtt::<i32, 2, D>::zero(); ranges.len() * 9];
-    const SOURCE: &str = concat!(include_str!("../sources/dense/fixed_fold.metal"), "\0");
+    // One command at a time keeps the device tables within the CPU path's scratch.
+    static WORKSPACE: Mutex<()> = Mutex::new(());
+    let workspace = WORKSPACE.lock().unwrap_or_else(PoisonError::into_inner);
     // SAFETY: The synchronous command borrows the two-prime matrix and the checked lookup slices until completion.
-    let ok = unsafe {
+    let status = unsafe {
         pgl_akita_metal_lookup_commit(
-            SOURCE.as_ptr().cast(),
+            shader::FOLD.as_ptr().cast(),
             shape,
             codes.as_ptr(),
             lookup.as_ptr().cast(),
@@ -179,29 +185,26 @@ fn run<F: Field + CanonicalEncoding, const D: usize>(
             output.as_mut_ptr().cast(),
         )
     };
-    if ok == 0 {
-        return None;
-    }
+    drop(workspace);
+    completed("lookup commitment", status)?;
     let weights = [
         F::pow2(view.limb_bits as usize),
         F::pow2(2 * view.limb_bits as usize),
     ];
-    Some(
-        cfg_chunks!(output, 9)
-            .map(|rows| {
-                rows.chunks_exact(3)
-                    .map(|limbs| {
-                        let mut ring = limbs[0].to_ring::<F>(view.params);
-                        for (limb, weight) in limbs[1..].iter().zip(weights) {
-                            limb.to_ring::<F>(view.params)
-                                .scale_accumulate_into(&mut ring, weight);
-                        }
-                        ring
-                    })
-                    .collect()
-            })
-            .collect(),
-    )
+    Ok(cfg_chunks!(output, 9)
+        .map(|rows| {
+            rows.chunks_exact(3)
+                .map(|limbs| {
+                    let mut ring = limbs[0].to_ring::<F>(view.params);
+                    for (limb, weight) in limbs[1..].iter().zip(weights) {
+                        limb.to_ring::<F>(view.params)
+                            .scale_accumulate_into(&mut ring, weight);
+                    }
+                    ring
+                })
+                .collect()
+        })
+        .collect())
 }
 
 #[cfg(test)]

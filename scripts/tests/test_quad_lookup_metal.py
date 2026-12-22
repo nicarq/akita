@@ -13,7 +13,7 @@ BACKEND = Path(__file__).resolve().parents[2] / "crates/akita-cpu-backend"
     sys.platform == "darwin" and platform.machine() == "arm64", "requires Apple Silicon"
 )
 class PackedQuadMetalTests(unittest.TestCase):
-    def test_missing_encoder_requests_cpu_fallback(self):
+    def test_missing_encoder_is_reported_as_a_failure(self):
         shaders = BACKEND / "src/opaque/sumcheck"
         source = (
             (shaders / "p64_ext2.metal").read_bytes()

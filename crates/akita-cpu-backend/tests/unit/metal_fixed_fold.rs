@@ -1,4 +1,5 @@
 use super::*;
+use crate::metal::fault;
 use std::time::Instant;
 
 #[test]
@@ -43,13 +44,14 @@ fn metal_subring_fold_matches_cpu() {
             );
             let cpu_us = start.elapsed().as_micros();
             let start = Instant::now();
-            assert!(cache.metal_fold(
+            let served = cache.metal_fold(
                 cache.spectra.as_deref(),
                 &range,
                 &weights,
                 &mut actual,
-                None
-            ));
+                None,
+            );
+            assert!(served.unwrap());
             let gpu_us = start.elapsed().as_micros();
             assert!(actual == cpu);
             eprintln!("range={range:?} cpu_us={cpu_us} metal_us={gpu_us}");
@@ -97,7 +99,9 @@ fn raw_metal_subring_fold_matches_precomputed_spectra() {
             &weights,
             &mut cpu,
         );
-        assert!(cache.metal_fold(None, &range, &weights, &mut actual, Some(&words)));
+        assert!(cache
+            .metal_fold(None, &range, &weights, &mut actual, Some(&words))
+            .unwrap());
         assert!(actual == cpu);
     }
 
@@ -112,7 +116,15 @@ fn raw_metal_subring_fold_matches_precomputed_spectra() {
         .fold::<RING_D>(&challenges, &chunks, false, Some(&words))
         .unwrap()
         .unwrap();
+    let fails = |cache: &FixedFoldNtt| {
+        let failed = fault::during("subring fold", || {
+            cache.fold::<RING_D>(&challenges, &chunks, true, Some(&words))
+        });
+        assert!(matches!(failed, Err(AkitaError::Device(_))));
+    };
+    fails(&cache);
     cache.spectra.take();
+    fails(&cache);
     let actual = cache
         .fold::<RING_D>(&challenges, &chunks, true, Some(&words))
         .unwrap()

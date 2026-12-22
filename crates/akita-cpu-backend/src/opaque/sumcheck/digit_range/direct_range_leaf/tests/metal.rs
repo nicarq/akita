@@ -11,7 +11,7 @@ fn point(i: usize) -> E {
 }
 
 #[test]
-fn quartic_metal_recovery_preserves_odd_tail_and_later_rounds() {
+fn metal_rounds_match_the_cpu_and_a_failed_kernel_is_an_error() {
     let count = (1usize << 26) + 3;
     let mut bytes: Vec<_> = (0..(3 * count).div_ceil(8))
         .map(|i| ((i * 91 + i / 7) >> 2) as u8)
@@ -44,21 +44,16 @@ fn quartic_metal_recovery_preserves_odd_tail_and_later_rounds() {
         let r = point(bits + round);
         cpu.ingest_challenge(round, r);
         gpu.ingest_challenge(round, r);
-        if round == 6 {
-            let state = std::mem::replace(
-                &mut gpu.range_image,
-                LowBasisRangeImageStorage::Materialized(Vec::new()),
-            );
-            if let LowBasisRangeImageStorage::Metal(device) = state {
-                gpu.range_image = LowBasisRangeImageStorage::Materialized(device.recover());
-                gpu.cached_round_poly = None;
-            } else {
-                gpu.range_image = state;
-            }
-        }
     }
     assert_eq!(
         gpu.final_range_image_eval().unwrap(),
         cpu.final_range_image_eval().unwrap()
     );
+
+    let mut gpu = make();
+    gpu.metal_kernels = true;
+    let failed = crate::metal::fault::during("range-check round", || {
+        (0..bits).try_for_each(|round| gpu.bind_challenge(round, point(bits + round)))
+    });
+    assert!(matches!(failed, Err(AkitaError::Device(_))), "{failed:?}");
 }

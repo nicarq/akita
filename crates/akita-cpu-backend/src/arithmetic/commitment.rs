@@ -506,12 +506,7 @@ impl<F: Field, E> CpuBackend<F, E> {
                     NttTransformDomain::Negacyclic,
                 )?;
                 if let Some(rows) = prepared.with_shared_ntt::<D, _>(key, |slot| {
-                    Ok(super::metal_packed::commit(
-                        slot,
-                        digits,
-                        row_width,
-                        num_live_blocks,
-                    ))
+                    super::metal_packed::commit(slot, digits, row_width, num_live_blocks)
                 })? {
                     tracing::debug!(
                         blocks = num_live_blocks,

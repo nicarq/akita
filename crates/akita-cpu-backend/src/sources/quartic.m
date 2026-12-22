@@ -27,7 +27,7 @@ static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
 static id<MTLComputePipelineState> quartic, reduce;
 
-static void prepare_quartic(const char *source) {
+int pgl_akita_quartic_prepare(const char *source) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         device = MTLCreateSystemDefaultDevice();
@@ -44,12 +44,12 @@ static void prepare_quartic(const char *source) {
         quartic = [device newComputePipelineStateWithFunction:first error:NULL];
         reduce = [device newComputePipelineStateWithFunction:second error:NULL];
     });
+    return queue && quartic.maxTotalThreadsPerThreadgroup >= 128 && reduce.maxTotalThreadsPerThreadgroup >= 128;
 }
 
 void *pgl_akita_quartic_open(const char *source, const uint8_t *data, uint32_t n, const QuarticField *values) {
     @autoreleasepool {
-        prepare_quartic(source);
-        if (!queue || quartic.maxTotalThreadsPerThreadgroup < 128 || reduce.maxTotalThreadsPerThreadgroup < 128)
+        if (!pgl_akita_quartic_prepare(source))
             return NULL;
         PGLAKQuarticState *s = [[PGLAKQuarticState alloc] init];
         s->digits = n;

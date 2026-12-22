@@ -726,7 +726,7 @@ impl<E: Field + Ring + Unreduced> LowBasisRangeCheckProver<E> {
         &mut self,
         prefix: OctetPrefix<E>,
         r: E,
-    ) -> LowBasisRangeImageStorage<E>
+    ) -> Result<LowBasisRangeImageStorage<E>, AkitaError>
     where
         E: Fold,
     {
@@ -756,12 +756,9 @@ impl<E: Field + Ring + Unreduced> LowBasisRangeCheckProver<E> {
                 weights,
             } => {
                 #[cfg(akita_fold_metal)]
-                if self.metal_kernels {
-                    if let Some(device) =
-                        metal::MetalQuartic::start(&source, &quad_values, r, &self.split_eq)
-                    {
-                        return LowBasisRangeImageStorage::Metal(device);
-                    }
+                if self.metal_kernels && metal::MetalQuartic::serves(&source, &quad_values) {
+                    return metal::MetalQuartic::start(&source, &quad_values, r, &self.split_eq)
+                        .map(LowBasisRangeImageStorage::Metal);
                 }
                 DirectRangePrefixState::Round3 {
                     octet_terms: octet_class_terms(&self.range_poly, &quad_values, r),
@@ -823,14 +820,14 @@ impl<E: Field + Ring + Unreduced> LowBasisRangeCheckProver<E> {
                     )
                 };
                 self.cached_round_poly = next_round_poly;
-                return LowBasisRangeImageStorage::Materialized(range_image);
+                return Ok(LowBasisRangeImageStorage::Materialized(range_image));
             }
         };
-        LowBasisRangeImageStorage::OctetPrefix(OctetPrefix {
+        Ok(LowBasisRangeImageStorage::OctetPrefix(OctetPrefix {
             digits: source,
             width,
             state,
-        })
+        }))
     }
 }
 

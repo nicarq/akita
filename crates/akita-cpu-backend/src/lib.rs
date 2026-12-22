@@ -8,6 +8,7 @@ pub(crate) mod arithmetic;
 mod cache;
 pub(crate) mod commitment;
 pub(crate) mod kernels;
+mod metal;
 pub(crate) mod opaque;
 mod portable_witness;
 pub(crate) mod setup;
@@ -25,6 +26,7 @@ pub use commitment::{
     GroupContext, PortableCompressionOutput, PortableCompressionState, SetupPrefixProverRegistry,
     SetupPrefixSlot,
 };
+pub use metal::MetalKernels;
 pub use opaque::standalone;
 pub use opaque::{
     evaluate_root_polynomial, CpuBackend, CpuExportPacket, CpuImportPacket, CpuPacketDescriptor,

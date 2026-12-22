@@ -37,7 +37,6 @@ mod constant_quad_norms;
 use self::constant_quad_norms::ConstantQuadNorms;
 #[path = "quad_classes.rs"]
 mod quad_classes;
-use crate::sources::packed_digits::PackedQuadPairs;
 use quad_classes::QuadClasses;
 
 /// Maximum number of coefficient rounds served from the compact witness.
@@ -706,9 +705,9 @@ fn lookup_pairs<E: Field + Unreduced, const G: usize, const SKIP_LINEAR: bool>(
     eq_low: &[E],
     eq_high: &[E],
     pairs: std::ops::Range<usize>,
-    out: Option<&mut [E]>,
+    mut out: Option<&mut [E]>,
 ) -> [E; 3] {
-    let fold = |entry: usize| {
+    let fold_entry = |entry: usize| {
         let entry = &classes[entry * G..(entry + 1) * G];
         let mut value = lookups[usize::from(entry[0])];
         for (j, &c) in entry.iter().enumerate().skip(1) {
@@ -721,18 +720,6 @@ fn lookup_pairs<E: Field + Unreduced, const G: usize, const SKIP_LINEAR: bool>(
         let first = &tile[..2 * G];
         first == &tile[tile.len() - 2 * G..] && tile.chunks_exact(2 * G).all(|p| p == first)
     };
-    lookup_pairs_by::<E, G, SKIP_LINEAR>(class_count, fold, uniform, eq_low, eq_high, pairs, out)
-}
-
-fn lookup_pairs_by<E: Field + Unreduced, const G: usize, const SKIP_LINEAR: bool>(
-    class_count: usize,
-    fold_entry: impl Fn(usize) -> E,
-    uniform: impl Fn(usize, usize) -> bool,
-    eq_low: &[E],
-    eq_high: &[E],
-    pairs: std::ops::Range<usize>,
-    mut out: Option<&mut [E]>,
-) -> [E; 3] {
     let low_mask = eq_low.len() - 1;
     let low_bits = eq_low.len().trailing_zeros();
     const LOOKUP_TILE_PAIRS: usize = 64;
@@ -915,7 +902,7 @@ impl<E: Field + Ring + Unreduced> CompactQuotientPrefix<E> {
             witness,
             count,
             metal_kernels && layout.packed_lanes && last_round >= 3,
-        );
+        )?;
         let scan = |task: usize, output: Option<&mut [u16]>| {
             let start = task * task_lanes;
             let lanes = (live_lane_count - start).min(task_lanes);
@@ -932,6 +919,7 @@ impl<E: Field + Ring + Unreduced> CompactQuotientPrefix<E> {
                 .enumerate()
                 .map(|(task, out)| scan(task, Some(out)))
                 .reduce_with(ScanTotals::merge),
+            #[cfg(akita_fold_metal)]
             QuadClasses::Packed { .. } => (0..live_lane_count.div_ceil(task_lanes))
                 .into_par_iter()
                 .map(|task| scan(task, None))
@@ -944,6 +932,7 @@ impl<E: Field + Ring + Unreduced> CompactQuotientPrefix<E> {
                 .enumerate()
                 .map(|(task, out)| scan(task, Some(out)))
                 .reduce(ScanTotals::merge),
+            #[cfg(akita_fold_metal)]
             QuadClasses::Packed { .. } => (0..live_lane_count.div_ceil(task_lanes))
                 .map(|task| scan(task, None))
                 .reduce(ScanTotals::merge),
@@ -1036,15 +1025,15 @@ impl<E: Field + Ring + Unreduced> CompactQuotientPrefix<E> {
         &self,
         split_eq: &GruenSplitEq<E>,
         recovery: Option<PreparedLinearQRecovery<'a, E>>,
-    ) -> PrefixNormRound<'a, E> {
-        match self.challenges.len() {
+    ) -> Result<PrefixNormRound<'a, E>, AkitaError> {
+        Ok(match self.challenges.len() {
             0 => PrefixNormRound::Polynomial(self.norm_cache.round0_norm_poly()),
             1 => PrefixNormRound::Polynomial(self.norm_cache.round1_norm_poly(self.challenges[0])),
             2 if self.histogram_round2 => PrefixNormRound::Terms(self.round2_norm_terms()),
             round => {
-                PrefixNormRound::Terms(self.lookup_round_terms(round, split_eq, recovery, None))
+                PrefixNormRound::Terms(self.lookup_round_terms(round, split_eq, recovery, None)?)
             }
-        }
+        })
     }
 
     /// Materialize the witness folded by every challenge so far and return it
@@ -1054,10 +1043,10 @@ impl<E: Field + Ring + Unreduced> CompactQuotientPrefix<E> {
         witness: PackedSignedDigitView<'_>,
         split_eq: &GruenSplitEq<E>,
         recovery: Option<PreparedLinearQRecovery<'a, E>>,
-    ) -> (Vec<E>, PrefixNormRound<'a, E>) {
+    ) -> Result<(Vec<E>, PrefixNormRound<'a, E>), AkitaError> {
         debug_assert_eq!(self.challenges.len(), self.last_round);
-        match self.last_round {
-            1 => {
+        Ok(match (self.last_round, &self.classes) {
+            (1, _) => {
                 let r0 = self.challenges[0];
                 let half = (self.b / 2) as i16;
                 let lut = CompactPairFoldLut::from_contiguous_range(-half, half - 1, r0);
@@ -1066,18 +1055,19 @@ impl<E: Field + Ring + Unreduced> CompactQuotientPrefix<E> {
                     PrefixNormRound::Polynomial(self.norm_cache.round1_norm_poly(r0)),
                 )
             }
-            2 if self.histogram_round2 => (
-                cfg_into_iter!(0..self.classes.len())
-                    .map(|index| self.quad_fold[usize::from(self.classes.at(index))])
+            (2, QuadClasses::Expanded(classes)) if self.histogram_round2 => (
+                cfg_iter!(classes)
+                    .map(|&class| self.quad_fold[usize::from(class)])
                     .collect(),
                 PrefixNormRound::Terms(self.round2_norm_terms()),
             ),
-            round => {
+            (round, _) => {
                 let mut folded = vec![E::zero(); self.classes.len() >> (round - 2)];
-                let terms = self.lookup_round_terms(round, split_eq, recovery, Some(&mut folded));
+                let terms =
+                    self.lookup_round_terms(round, split_eq, recovery, Some(&mut folded))?;
                 (folded, PrefixNormRound::Terms(terms))
             }
-        }
+        })
     }
 
     /// Round-2 range-image terms from the class histograms.
@@ -1146,7 +1136,7 @@ impl<E: Field + Ring + Unreduced> CompactQuotientPrefix<E> {
         split_eq: &GruenSplitEq<E>,
         recovery: Option<PreparedLinearQRecovery<'a, E>>,
         out: Option<&mut [E]>,
-    ) -> NormRoundTerms<'a, E> {
+    ) -> Result<NormRoundTerms<'a, E>, AkitaError> {
         let totals = match (round, recovery.is_some()) {
             (2, false) => self.lookup_round::<1, false>(split_eq, out),
             (2, true) => self.lookup_round::<1, true>(split_eq, out),
@@ -1159,17 +1149,15 @@ impl<E: Field + Ring + Unreduced> CompactQuotientPrefix<E> {
             (6, false) => self.lookup_round::<16, false>(split_eq, out),
             (6, true) => self.lookup_round::<16, true>(split_eq, out),
             _ => unreachable!("compact prefix rounds are capped by MAX_PREFIX_ROUNDS"),
-        };
-        NormRoundTerms::from_totals(totals, recovery)
+        }?;
+        Ok(NormRoundTerms::from_totals(totals, recovery))
     }
 
     fn lookup_round<const G: usize, const SKIP_LINEAR: bool>(
         &self,
         split_eq: &GruenSplitEq<E>,
         out: Option<&mut [E]>,
-    ) -> [E; 3] {
-        #[cfg(akita_fold_metal)]
-        let mut out = out;
+    ) -> Result<[E; 3], AkitaError> {
         let class_count = 1 << (4 * self.digit_bits);
         let group_weights = EqPolynomial::evals(&self.challenges[2..])
             .expect("compact prefix challenge count is bounded");
@@ -1193,24 +1181,16 @@ impl<E: Field + Ring + Unreduced> CompactQuotientPrefix<E> {
         };
         let (eq_low, eq_high) = split_eq.remaining_eq_tables();
         let pair_count = self.classes.len() / (2 * G);
-        #[cfg(akita_fold_metal)]
-        if let QuadClasses::Packed {
-            metal: Some(metal), ..
-        } = &self.classes
-        {
+        let classes = match &self.classes {
+            QuadClasses::Expanded(classes) => classes,
+            #[cfg(akita_fold_metal)]
             // SAFETY: Packed construction selects Ext2<Prime64Offset59>. Each pair covers 2*G quads.
-            if let Some(sums) = unsafe {
-                metal.evaluate::<E, G, SKIP_LINEAR>(
-                    pair_count,
-                    lookups,
-                    eq_low,
-                    eq_high,
-                    out.as_deref_mut(),
-                )
-            } {
-                return sums;
+            QuadClasses::Packed { metal, .. } => {
+                return unsafe {
+                    metal.evaluate::<E, G, SKIP_LINEAR>(pair_count, lookups, eq_low, eq_high, out)
+                }
             }
-        }
+        };
         let task_pairs = pair_count
             .div_ceil(parallel_tasks(TASKS_PER_THREAD))
             .max(MIN_LOOKUP_TASK_PAIRS);
@@ -1220,42 +1200,20 @@ impl<E: Field + Ring + Unreduced> CompactQuotientPrefix<E> {
         let run = |task: usize, out: Option<&mut [E]>| {
             let start = task * task_pairs;
             let pairs = start..(start + task_pairs).min(pair_count);
-            match &self.classes {
-                QuadClasses::Expanded(classes) => {
-                    if let Some(norms) = &constant_quad_norms {
-                        if ConstantQuadNorms::<E>::supports(classes, &pairs) {
-                            return norms.sum(lookups, classes, eq_low, eq_high, pairs);
-                        }
-                    }
-                    lookup_pairs::<E, G, SKIP_LINEAR>(
-                        lookups,
-                        class_count,
-                        classes,
-                        eq_low,
-                        eq_high,
-                        pairs,
-                        out,
-                    )
-                }
-                QuadClasses::Packed { witness, .. } => {
-                    let raw = PackedQuadPairs::new(witness.view())
-                        .expect("packed quad witness was validated at construction");
-                    let fold = |entry: usize| {
-                        (0..G).fold(E::zero(), |sum, j| {
-                            sum + lookups[j * class_count + usize::from(raw.at(entry * G + j))]
-                        })
-                    };
-                    lookup_pairs_by::<E, G, SKIP_LINEAR>(
-                        class_count,
-                        fold,
-                        |s, e| raw.uniform::<G>(s, e),
-                        eq_low,
-                        eq_high,
-                        pairs,
-                        out,
-                    )
+            if let Some(norms) = &constant_quad_norms {
+                if ConstantQuadNorms::<E>::supports(classes, &pairs) {
+                    return norms.sum(lookups, classes, eq_low, eq_high, pairs);
                 }
             }
+            lookup_pairs::<E, G, SKIP_LINEAR>(
+                lookups,
+                class_count,
+                classes,
+                eq_low,
+                eq_high,
+                pairs,
+                out,
+            )
         };
         let parts: Vec<[E; 3]> = match out {
             Some(out) => cfg_chunks_mut!(out, 2 * task_pairs)
@@ -1266,7 +1224,7 @@ impl<E: Field + Ring + Unreduced> CompactQuotientPrefix<E> {
                 .map(|task| run(task, None))
                 .collect(),
         };
-        sum_partials(E::zero(), parts)
+        Ok(sum_partials(E::zero(), parts))
     }
 }
 
@@ -1326,13 +1284,13 @@ impl<E: Field + Ring + Unreduced> RelationRoundState<E> {
         &self,
         prefix: &CompactQuotientPrefix<E>,
         weights: &RelationWeightFactorization<E>,
-    ) -> (RoundMessage<E>, UnivariatePoly<E>) {
-        let norm = prefix.norm_round(&self.split_eq, self.split_eq.prepare_linear_q_recovery());
+    ) -> Result<(RoundMessage<E>, UnivariatePoly<E>), AkitaError> {
+        let norm = prefix.norm_round(&self.split_eq, self.split_eq.prepare_linear_q_recovery())?;
         let norm_poly = self.norm_poly_from_prefix(norm);
         let mut message =
             prefix.relation_message(weights.common_alpha_factor(), &self.linear_terms);
         message.add_assign(RoundMessage::from_polynomial(&norm_poly));
-        (message, norm_poly)
+        Ok((message, norm_poly))
     }
 }
 

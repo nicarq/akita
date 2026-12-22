@@ -96,15 +96,16 @@ impl<E: Field + Ring + Fold + Unreduced + 'static> ActiveStage<E> {
         }
     }
 
-    fn bind(&mut self, round: usize, challenge: E) {
+    fn bind(&mut self, round: usize, challenge: E) -> Result<(), AkitaError> {
         match self {
-            Self::Low(p) => p.ingest_challenge(round, challenge),
+            Self::Low(p) => return p.bind_challenge(round, challenge),
             Self::Product2(p) => p.ingest_challenge(round, challenge),
             Self::Product4(p) => p.ingest_challenge(round, challenge),
             Self::Product8(p) => p.ingest_challenge(round, challenge),
             Self::Leaf(p) => p.ingest_challenge(round, challenge),
             Self::Fused(p) => p.ingest_challenge(round, challenge),
         }
+        Ok(())
     }
 
     fn finalize(&mut self) {
@@ -422,7 +423,7 @@ impl<E: Field + Ring + Fold + Unreduced + 'static> DigitRangeSession<E> {
         let active = self.active.as_mut().ok_or_else(|| {
             AkitaError::Internal("stage 1 challenge binding has no active stage".into())
         })?;
-        active.bind(round, challenge);
+        active.bind(round, challenge)?;
         self.point.push(challenge);
         self.next_round += 1;
         if self.next_round == active.num_rounds() {

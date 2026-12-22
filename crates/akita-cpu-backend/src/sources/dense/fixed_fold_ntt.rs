@@ -1,6 +1,8 @@
 //! Frequency-major cache for an immutable source with a subring fold challenge.
 
 use super::poly::FoldWords;
+#[cfg(akita_fold_metal)]
+use crate::metal::{completed, opened, shader};
 use crate::sources::poly_helpers::ValidatedSparseChallenges;
 use akita_algebra::ntt::butterfly::{forward_ntt, inverse_ntt};
 use akita_algebra::ntt::tables::Q64_PRIMES;
@@ -32,7 +34,7 @@ pub(super) struct FixedFoldNtt {
     live_rings: usize,
     blocks: usize,
     #[cfg(akita_fold_metal)]
-    metal: std::sync::OnceLock<Option<MetalKey>>,
+    metal: std::sync::OnceLock<MetalKey>,
     // [position][digit][frequency][block][residue]
     spectra: Option<Vec<u32>>,
     twiddles: NttTwiddles<i32, SUBRING_D>,
@@ -165,6 +167,8 @@ impl FixedFoldNtt {
         Ok(spectra)
     }
 
+    /// Fill `output` on the GPU. Returns `false`, leaving `output` as it was,
+    /// for a shape that the kernel does not serve.
     #[cfg(akita_fold_metal)]
     fn metal_fold<const D: usize>(
         &self,
@@ -173,7 +177,7 @@ impl FixedFoldNtt {
         weights: &[i32],
         output: &mut [[i32; D]],
         raw_words: Option<&FoldWords<'_>>,
-    ) -> bool {
+    ) -> Result<bool, AkitaError> {
         #[repr(C)]
         struct Shape {
             blocks: u32,
@@ -207,18 +211,18 @@ impl FixedFoldNtt {
             ) -> i32;
         }
         let Ok(blocks) = u32::try_from(self.blocks) else {
-            return false;
+            return Ok(false);
         };
         let Ok(rows) = u32::try_from(output.len()) else {
-            return false;
+            return Ok(false);
         };
         if D != RING_D
             || rows > u32::MAX / 4096
             || blocks > u32::MAX / 128
             || range.end > self.blocks
-            || range.start > range.end
+            || range.start >= range.end
         {
-            return false;
+            return Ok(false);
         }
         let shape = Shape {
             blocks,
@@ -235,28 +239,28 @@ impl FixedFoldNtt {
             .iter()
             .map(|&x| PRIME.from_canonical(x).raw())
             .collect();
-        const SOURCE: &str = concat!(include_str!("fixed_fold.metal"), "\0");
         let Some(spectra) = spectra else {
             let Some(raw) = raw_words else {
-                return false;
+                return Ok(false);
             };
             let Some(words) = self
                 .live_rings
                 .checked_mul(RING_D)
                 .and_then(|n| raw.as_slice().get(..n))
             else {
-                return false;
+                return Ok(false);
             };
             let registered = match raw {
-                FoldWords::Shared(owner) => {
-                    self.packing.as_ref().and_then(|pack| pack.metal_key(owner))
-                }
+                FoldWords::Shared(owner) => match &self.packing {
+                    Some(packing) => packing.metal_key(owner)?,
+                    None => None,
+                },
                 FoldWords::Borrowed(_) => None,
             };
             // SAFETY: The live canonical prefix is borrowed until the synchronous command completes.
-            return unsafe {
+            completed("subring fold", unsafe {
                 pgl_akita_metal_raw_ntt(
-                    SOURCE.as_ptr().cast(),
+                    shader::FOLD.as_ptr().cast(),
                     registered.map_or(std::ptr::null_mut(), |key| key.handle.as_ptr()),
                     words.as_ptr(),
                     std::mem::size_of_val(words),
@@ -264,32 +268,35 @@ impl FixedFoldNtt {
                     weights.as_ptr(),
                     tables.as_ptr().cast(),
                     output.as_mut_ptr().cast(),
-                ) != 0
-            };
+                )
+            })?;
+            return Ok(true);
         };
-        let Some(key) = self.metal.get_or_init(|| {
+        let key = if let Some(key) = self.metal.get() {
+            key
+        } else {
             // SAFETY: The key allocation is immutable and belongs to this struct for the handle's lifetime.
-            let handle = unsafe {
+            let handle = opened("fold key", unsafe {
                 pgl_akita_metal_fold_key(
-                    SOURCE.as_ptr().cast(),
+                    shader::FOLD.as_ptr().cast(),
                     spectra.as_ptr().cast(),
                     std::mem::size_of_val(spectra),
                 )
-            };
-            std::ptr::NonNull::new(handle).map(MetalKey)
-        }) else {
-            return false;
+            })?;
+            let key = MetalKey(handle);
+            self.metal.get_or_init(|| key)
         };
         // SAFETY: Each input is live until the synchronous dispatch completes. The output holds rows * D words and has an exclusive borrow.
-        unsafe {
+        completed("subring fold", unsafe {
             pgl_akita_metal_fold(
                 key.0.as_ptr(),
                 &shape,
                 weights.as_ptr(),
                 tables.as_ptr().cast(),
                 output.as_mut_ptr().cast(),
-            ) != 0
-        }
+            )
+        })?;
+        Ok(true)
     }
 
     fn fill_cpu<const D: usize>(
@@ -417,8 +424,7 @@ impl FixedFoldNtt {
             let mut part = zero_vec(width, [0i32; D])?;
             #[cfg(akita_fold_metal)]
             if metal_kernels
-                && !blocks.is_empty()
-                && self.metal_fold(spectra, &blocks, &spectrum_challenges, &mut part, raw_words)
+                && self.metal_fold(spectra, &blocks, &spectrum_challenges, &mut part, raw_words)?
             {
                 rows.push(part);
                 continue;

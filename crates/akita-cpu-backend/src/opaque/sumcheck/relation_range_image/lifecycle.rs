@@ -239,7 +239,7 @@ impl<E: Field + Ring + Unreduced> RelationRangeImageProver<E> {
             cached_round_message: None,
             rounds_completed: 0,
         };
-        state.advance_phase(&mut phase);
+        state.advance_phase(&mut phase)?;
         Ok(Self { phase, state })
     }
 
@@ -328,7 +328,7 @@ impl<E: Field + Ring + Unreduced> RelationRangeImageProver<E> {
 }
 
 impl<E: Field + Ring + Unreduced> RelationRoundState<E> {
-    pub(super) fn advance_phase(&mut self, phase: &mut Phase<E>) {
+    pub(super) fn advance_phase(&mut self, phase: &mut Phase<E>) -> Result<(), AkitaError> {
         if let Phase::CompactPrefix {
             witness,
             weights,
@@ -340,7 +340,7 @@ impl<E: Field + Ring + Unreduced> RelationRoundState<E> {
                     witness.view(),
                     &self.split_eq,
                     self.split_eq.prepare_linear_q_recovery(),
-                );
+                )?;
                 let mut relation =
                     engine.relation_message(weights.common_alpha_factor(), &self.linear_terms);
                 let norm_poly = self.norm_poly_from_prefix(norm);
@@ -356,7 +356,7 @@ impl<E: Field + Ring + Unreduced> RelationRoundState<E> {
         }
 
         if self.rounds_completed < self.coefficient_bits() {
-            return;
+            return Ok(());
         }
         if let Phase::Coefficient {
             witness, relation, ..
@@ -396,6 +396,7 @@ impl<E: Field + Ring + Unreduced> RelationRoundState<E> {
                 lane.prepare_weights(self.live_lane_count, weight_scale, &mut self.linear_terms);
             }
         }
+        Ok(())
     }
 
     #[inline]

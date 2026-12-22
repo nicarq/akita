@@ -1,5 +1,9 @@
+use crate::metal::{completed, shader};
 use crate::sources::packed_digits::PackedSignedDigitView;
-use akita_algebra::{CanonicalEncoding, CyclotomicCrtNtt, CyclotomicRing, Field, MontCoeff};
+use akita_algebra::{
+    CanonicalEncoding, CrtNttParamSet, CyclotomicCrtNtt, CyclotomicRing, Field, MontCoeff,
+};
+use akita_error::AkitaError;
 use akita_types::ntt_cache::PreparedNttCache;
 use std::ffi::c_char;
 
@@ -23,12 +27,20 @@ unsafe extern "C" {
     ) -> i32;
 }
 
-pub(crate) fn commit<F: Field + CanonicalEncoding, const D: usize>(
-    slot: &PreparedNttCache<D>,
-    digits: PackedSignedDigitView<'_>,
+struct Inputs<'a, const D: usize> {
+    stored: usize,
+    bytes: &'a [u8],
+    params: &'a CrtNttParamSet<i32, 3, D>,
+    matrix: &'a [CyclotomicCrtNtt<i32, 3, D>],
+}
+
+/// The kernel's inputs, or `None` for a commitment whose shape it does not serve.
+fn inputs<'a, F: Field + CanonicalEncoding, const D: usize>(
+    slot: &'a PreparedNttCache<D>,
+    digits: PackedSignedDigitView<'a>,
     cols: usize,
     blocks: usize,
-) -> Option<Vec<Vec<CyclotomicRing<F, D>>>> {
+) -> Option<Inputs<'a, D>> {
     if D != 512 || cols != 2048 || digits.len() < 16 * cols * D || !digits.len().is_multiple_of(D) {
         return None;
     }
@@ -46,9 +58,29 @@ pub(crate) fn commit<F: Field + CanonicalEncoding, const D: usize>(
         .next_multiple_of(4)
         .checked_mul(cols)?
         .checked_mul(D)?;
-    if logical > u32::MAX as usize / 3 {
-        return None;
-    }
+    (logical <= u32::MAX as usize / 3).then_some(Inputs {
+        stored,
+        bytes,
+        params,
+        matrix,
+    })
+}
+
+pub(crate) fn commit<F: Field + CanonicalEncoding, const D: usize>(
+    slot: &PreparedNttCache<D>,
+    digits: PackedSignedDigitView<'_>,
+    cols: usize,
+    blocks: usize,
+) -> Result<Option<Vec<Vec<CyclotomicRing<F, D>>>>, AkitaError> {
+    let Some(Inputs {
+        stored,
+        bytes,
+        params,
+        matrix,
+    }) = inputs::<F, D>(slot, digits, cols, blocks)
+    else {
+        return Ok(None);
+    };
     let shape = Shape {
         blocks: blocks as u32,
         cols: cols as u32,
@@ -65,13 +97,12 @@ pub(crate) fn commit<F: Field + CanonicalEncoding, const D: usize>(
                 .map(|&x| q.mul(x, MontCoeff::from_raw(q.montsq)).raw()),
         );
     }
-    const SOURCE: &str = concat!(include_str!("../sources/dense/fixed_fold.metal"), "\0");
     let mut out = vec![CyclotomicCrtNtt::<i32, 3, D>::zero(); blocks * 2];
     // SAFETY: Each CRT ring is transparent over 3×D contiguous i32 words. The blocking
     // command borrows the slices above and writes only the initialized output slice.
-    let ok = unsafe {
+    let status = unsafe {
         pgl_akita_metal_packed_commit(
-            SOURCE.as_ptr().cast(),
+            shader::FOLD.as_ptr().cast(),
             &shape,
             bytes.as_ptr(),
             matrix.as_ptr().cast(),
@@ -79,24 +110,22 @@ pub(crate) fn commit<F: Field + CanonicalEncoding, const D: usize>(
             out.as_mut_ptr().cast(),
         )
     };
-    if ok == 0 {
-        return None;
-    }
+    completed("packed commitment", status)?;
     #[cfg(feature = "parallel")]
     {
         use rayon::prelude::*;
-        Some(
+        Ok(Some(
             out.par_chunks_exact(2)
                 .map(|rows| rows.iter().map(|r| r.to_ring::<F>(params)).collect())
                 .collect(),
-        )
+        ))
     }
     #[cfg(not(feature = "parallel"))]
     {
-        Some(
+        Ok(Some(
             out.chunks_exact(2)
                 .map(|rows| rows.iter().map(|r| r.to_ring::<F>(params)).collect())
                 .collect(),
-        )
+        ))
     }
 }

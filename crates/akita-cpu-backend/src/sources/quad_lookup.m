@@ -29,8 +29,7 @@ static id<MTLBuffer> alias(void *pointer, size_t length) {
                                   options:MTLResourceStorageModeShared
                               deallocator:nil];
 }
-void *pgl_akita_quad_lookup_open(const uint8_t *bytes, size_t length,
-                             const char *source) {
+int pgl_akita_quad_lookup_prepare(const char *source) {
   @autoreleasepool {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -52,18 +51,25 @@ void *pgl_akita_quad_lookup_open(const uint8_t *bytes, size_t length,
                       [library newFunctionWithName:@"reduce_packed_quad_norm"]
                                                 error:&err];
     });
+    return queue && lookupPipeline.threadExecutionWidth == 32 &&
+           reducePipeline.threadExecutionWidth == 32 &&
+           lookupPipeline.maxTotalThreadsPerThreadgroup >= 128 &&
+           reducePipeline.maxTotalThreadsPerThreadgroup >= 96;
+  }
+}
+void *pgl_akita_quad_lookup_open(const uint8_t *bytes, size_t length,
+                             const char *source) {
+  @autoreleasepool {
     size_t page = getpagesize(), body = length / page * page,
            tail = length - body;
-    if (!lookupPipeline || !reducePipeline ||
-        lookupPipeline.threadExecutionWidth != 32 ||
-        reducePipeline.threadExecutionWidth != 32 ||
-        lookupPipeline.maxTotalThreadsPerThreadgroup < 128 ||
-        reducePipeline.maxTotalThreadsPerThreadgroup < 96 || !body ||
+    if (!pgl_akita_quad_lookup_prepare(source) || !body ||
         length > UINT32_MAX || length % 3 ||
-        !pgl_akita_quad_lookup_buffers_fit(device.maxBufferLength, body, tail, 0) ||
-        ((uintptr_t)bytes % page))
+        !pgl_akita_quad_lookup_buffers_fit(device.maxBufferLength, body, tail, 0))
       return NULL;
-    id<MTLBuffer> mainBuffer = alias((void *)bytes, body),
+    id<MTLBuffer> mainBuffer =
+                      (uintptr_t)bytes % page
+                          ? [device newBufferWithBytes:bytes length:body options:0]
+                          : alias((void *)bytes, body),
                   tailBuffer = [device newBufferWithLength:MAX(tail, 16)
                                                    options:0];
     if (!mainBuffer || !tailBuffer)
@@ -91,8 +97,9 @@ int pgl_akita_quad_lookup_round(void *h, uint32_t quadsPerEntry, uint32_t pairs,
     id<MTLBuffer> mainBuffer = owner->main;
     size_t page = getpagesize(), length = target ? (size_t)pairs * 32 : 0,
            body = length / page * page, tail = length - body;
+    BOOL copyBody = (uintptr_t)target % page != 0;
     if (!pairs || (uint64_t)pairs * quadsPerEntry != owner->quadPairs ||
-        !lowLength || ((uintptr_t)target % page) ||
+        !lowLength ||
         highLength < (pairs + lowLength - 1) / lowLength)
       return 0;
     PackedQuadShape shape = {quadsPerEntry,
@@ -127,7 +134,9 @@ int pgl_akita_quad_lookup_round(void *h, uint32_t quadsPerEntry, uint32_t pairs,
                       newBufferWithLength:partialBytes
                                   options:MTLResourceStorageModePrivate],
                   result = [device newBufferWithLength:48 options:0];
-    id<MTLBuffer> out = body ? alias(target, body) : edge;
+    id<MTLBuffer> out = !body      ? edge
+                        : copyBody ? [device newBufferWithLength:body options:0]
+                                   : alias(target, body);
     if (!lookupTable || !lowBuffer || !highBuffer || !out || !edge ||
         !partial || !result)
       return 0;
@@ -157,6 +166,8 @@ int pgl_akita_quad_lookup_round(void *h, uint32_t quadsPerEntry, uint32_t pairs,
     if (command.status != MTLCommandBufferStatusCompleted)
       return 0;
     memcpy(total, result.contents, 48);
+    if (body && copyBody)
+      memcpy(target, out.contents, body);
     if (tail)
       memcpy((char *)target + body, edge.contents, tail);
     return 1;

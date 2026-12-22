@@ -278,11 +278,7 @@ where
                 "relation session round order or claim mismatch".into(),
             ));
         }
-        let polynomial = akita_sumcheck::SumcheckInstanceProver::compute_round_univariate(
-            &mut self.prover,
-            round,
-            previous_claim,
-        );
+        let polynomial = self.prover.round_polynomial(previous_claim)?;
         if polynomial.degree() > 3 {
             return Err(AkitaError::Internal(
                 "relation session returned an invalid round polynomial".into(),
@@ -302,11 +298,7 @@ where
             AkitaError::InvalidInput("relation session challenge arrived early".into())
         })?;
         self.claim = polynomial.evaluate(challenge);
-        akita_sumcheck::SumcheckInstanceProver::ingest_challenge(
-            &mut self.prover,
-            round,
-            challenge,
-        );
+        self.prover.bind_challenge(challenge)?;
         self.next_round += 1;
         Ok(())
     }

@@ -11,6 +11,8 @@ use jolt_field::{CanonicalEncoding, ExtField, Field};
 
 use super::fixed_fold_ntt::RING_D;
 use crate::arithmetic::coefficient_packing::FusedPackingWeights;
+#[cfg(akita_fold_metal)]
+use crate::metal::{completed, opened, shader};
 use crate::opaque::SubringCoefficientPackingPlan;
 
 const Q: u64 = u64::MAX - 58;
@@ -76,7 +78,7 @@ pub(super) struct PackingStripes {
     #[cfg(akita_packing_sme)]
     transposing: Mutex<()>,
     #[cfg(akita_fold_metal)]
-    metal: OnceLock<Option<PackingKey>>,
+    metal: OnceLock<PackingKey>,
 }
 
 #[cfg(akita_fold_metal)]
@@ -131,9 +133,16 @@ impl PackingStripes {
     }
 
     #[cfg(akita_fold_metal)]
-    pub(super) fn metal_key(&self, owner: &std::sync::Arc<Vec<u64>>) -> Option<&PackingKey> {
+    pub(super) fn metal_key(
+        &self,
+        owner: &std::sync::Arc<Vec<u64>>,
+    ) -> Result<Option<&PackingKey>, AkitaError> {
         if self.source_words > owner.len() {
-            return None;
+            return Ok(None);
+        }
+        let of_owner = |key: &&PackingKey| std::sync::Arc::ptr_eq(&key.owner, owner);
+        if let Some(key) = self.metal.get() {
+            return Ok(Some(key).filter(of_owner));
         }
         unsafe extern "C" {
             fn pgl_akita_metal_pack_key(
@@ -142,46 +151,43 @@ impl PackingStripes {
                 bytes: usize,
             ) -> *mut std::ffi::c_void;
         }
-        const SHADER: &str = concat!(include_str!("packing.metal"), "\0");
-        self.metal
-            .get_or_init(|| {
-                // SAFETY: The handle retains the immutable allocation until Metal releases it.
-                let ptr = unsafe {
-                    pgl_akita_metal_pack_key(
-                        SHADER.as_ptr().cast(),
-                        owner.as_ptr(),
-                        self.source_words * std::mem::size_of::<u64>(),
-                    )
-                };
-                std::ptr::NonNull::new(ptr).map(|handle| PackingKey {
-                    handle,
-                    owner: owner.clone(),
-                })
-            })
-            .as_ref()
-            .filter(|key| std::sync::Arc::ptr_eq(&key.owner, owner))
+        // SAFETY: The handle retains the immutable allocation until Metal releases it.
+        let handle = opened("packing key", unsafe {
+            pgl_akita_metal_pack_key(
+                shader::PACKING.as_ptr().cast(),
+                owner.as_ptr(),
+                self.source_words * std::mem::size_of::<u64>(),
+            )
+        })?;
+        let key = PackingKey {
+            handle,
+            owner: owner.clone(),
+        };
+        Ok(Some(self.metal.get_or_init(|| key)).filter(of_owner))
     }
 
+    /// Fold the source's equal-length rows into `output`, one weight pair per
+    /// row. Returns `false`, leaving `output` as it was, for a shape that the
+    /// kernel does not serve.
     #[cfg(akita_fold_metal)]
-    pub(super) fn weighted_rows(
+    pub(super) fn weighted_rows_into(
         &self,
         owner: &std::sync::Arc<Vec<u64>>,
         weights: &[[u64; 2]],
-    ) -> Option<Vec<[u64; 2]>> {
+        output: &mut [[u64; 2]],
+    ) -> Result<bool, AkitaError> {
         if self.source_words != owner.len()
             || !(1..=64).contains(&weights.len())
-            || !owner.len().is_multiple_of(weights.len())
-            || weights.iter().flatten().any(|&w| w >= Q)
+            || output.len().checked_mul(weights.len()) != Some(owner.len())
+            || output.len() < 65536
+            || output.len() > u32::MAX as usize
+            || weights.iter().flatten().any(|&v| v >= Q)
         {
-            return None;
+            return Ok(false);
         }
-        let cells = owner.len() / weights.len();
-        if cells < 65536 {
-            return None;
-        }
-        let key = self.metal_key(owner)?;
-        let mut output = Vec::<[u64; 2]>::new();
-        output.try_reserve_exact(cells).ok()?;
+        let Some(key) = self.metal_key(owner)? else {
+            return Ok(false);
+        };
         unsafe extern "C" {
             fn pgl_akita_metal_weighted_rows(
                 handle: *mut std::ffi::c_void,
@@ -191,38 +197,20 @@ impl PackingStripes {
                 output: *mut [u64; 2],
             ) -> i32;
         }
-        // SAFETY: The key contains rows * cells words. The command writes both words of every output before returning success.
-        unsafe {
-            if pgl_akita_metal_weighted_rows(
+        // SAFETY: The source covers every row and the unique destination covers every column.
+        // The backend waits for GPU completion before releasing either borrow.
+        completed("row fold", unsafe {
+            pgl_akita_metal_weighted_rows(
                 key.handle.as_ptr(),
-                cells as u32,
+                output.len() as u32,
                 weights.len() as u32,
                 weights.as_ptr(),
                 output.as_mut_ptr(),
-            ) == 0
-            {
-                return None;
-            }
-            output.set_len(cells);
-        }
-        Some(output)
+            )
+        })?;
+        Ok(true)
     }
 
-    #[cfg(akita_fold_metal)]
-    pub(super) fn weighted_rows_into(&self,owner:&std::sync::Arc<Vec<u64>>,weights:&[[u64;2]],output:&mut [[u64;2]]) -> bool {
-        if self.source_words!=owner.len() || !(1..=64).contains(&weights.len())
-            || output.len().checked_mul(weights.len())!=Some(owner.len())
-            || output.len()<65536 || output.len()>u32::MAX as usize || weights.iter().flatten().any(|&v|v>=Q) {
-            return false;
-        }
-        let Some(key)=self.metal_key(owner) else{return false};
-        unsafe extern "C" {
-            fn pgl_akita_metal_weighted_rows(handle:*mut std::ffi::c_void,cells:u32,rows:u32,weights:*const [u64;2],output:*mut [u64;2])->i32;
-        }
-        // SAFETY: The source covers every row and the unique destination covers every column.
-        // The backend waits for GPU completion before releasing either borrow.
-        unsafe{pgl_akita_metal_weighted_rows(key.handle.as_ptr(),output.len() as u32,weights.len() as u32,weights.as_ptr(),output.as_mut_ptr())!=0}
-    }
     #[cfg(akita_packing_sme)]
     fn transpose(&self, source: &[u64]) -> Option<Vec<u64>> {
         let positions = self.positions;
@@ -335,10 +323,10 @@ impl PackingStripes {
                     output: *mut u64,
                 ) -> std::ffi::c_int;
             }
-            if let Some(key) = self.metal_key(owner) {
+            if let Some(key) = self.metal_key(owner)? {
                 let mut coordinates = vec![0u64; active_len];
                 // SAFETY: The checked shape bounds the source, weights and output for the synchronous dispatch.
-                let completed = unsafe {
+                completed("coefficient packing", unsafe {
                     pgl_akita_metal_pack(
                         key.handle.as_ptr(),
                         canonical_weights.as_ptr().cast(),
@@ -346,13 +334,11 @@ impl PackingStripes {
                         active_blocks as u32,
                         coordinates.as_mut_ptr(),
                     )
-                };
-                if completed != 0 {
-                    for (value, word) in out.iter_mut().zip(coordinates) {
-                        *value = F::from_u64(word);
-                    }
-                    return Ok(Some(out));
+                })?;
+                for (value, word) in out.iter_mut().zip(coordinates) {
+                    *value = F::from_u64(word);
                 }
+                return Ok(Some(out));
             }
         }
         #[cfg(not(akita_packing_sme))]
@@ -437,7 +423,7 @@ fn retained_row_output_replaces_every_previous_challenge(){
     let mut output=vec![[u64::MAX;2];cells];
     for seed in [7u64,0xa195_48b2_d2c3]{
         let weights=core::array::from_fn::<_,17,_>(|i|[seed.wrapping_mul(i as u64+1)%Q,Q-1-i as u64]);
-        assert!(key.weighted_rows_into(&source,&weights,&mut output));
+        assert!(key.weighted_rows_into(&source,&weights,&mut output).unwrap());
         for (i,got) in output.iter().enumerate(){
             let expected=core::array::from_fn(|c|{
                 let q=u128::from(Q);
@@ -446,6 +432,10 @@ fn retained_row_output_replaces_every_previous_challenge(){
             assert_eq!(*got,expected,"column {i}");
         }
     }
-    assert!(!key.weighted_rows_into(&source,&[[0,0];16],&mut output));
-    assert!(!key.weighted_rows_into(&source,&[[Q,1];17],&mut output));
+    assert!(!key.weighted_rows_into(&source,&[[0,0];16],&mut output).unwrap());
+    assert!(!key.weighted_rows_into(&source,&[[Q,1];17],&mut output).unwrap());
+    let failed=crate::metal::fault::during("row fold",||{
+        key.weighted_rows_into(&source,&[[1,0];17],&mut output)
+    });
+    assert!(matches!(failed,Err(AkitaError::Device(_))),"{failed:?}");
 }

@@ -155,31 +155,33 @@ impl<F: Field> DensePoly<F> {
         }
     }
 
-    /// Contract equal-length rows of this prepared canonical P64 source with two weights per row.
-    /// Returns canonical coordinate pairs when the shared Metal packing key is available.
-    pub fn metal_weighted_rows(&self, weights: &[[u64; 2]]) -> Option<Vec<[u64; 2]>> {
+    /// Fold the equal-length rows of this prepared canonical P64 source on the
+    /// GPU, with one pair of weights per row, into canonical coordinate pairs.
+    ///
+    /// Returns `false`, leaving `output` as it was, for a source without a
+    /// packing key or a shape that the kernel does not serve.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AkitaError::Device`] if the kernel does not finish.
+    pub fn metal_weighted_rows_into(
+        &self,
+        _opened: crate::MetalKernels,
+        weights: &[[u64; 2]],
+        output: &mut [[u64; 2]],
+    ) -> Result<bool, AkitaError> {
         #[cfg(akita_fold_metal)]
-        {
+        if let (Some(packing), Some(words)) = (
             self.fixed_fold_ntt
-                .as_ref()?
-                .packing
-                .as_ref()?
-                .weighted_rows(self.shared_words()?, weights)
+                .as_ref()
+                .and_then(|cache| cache.packing.as_ref()),
+            self.shared_words(),
+        ) {
+            return packing.weighted_rows_into(words, weights, output);
         }
         #[cfg(not(akita_fold_metal))]
-        {
-            let _ = weights;
-            None
-        }
-    }
-
-    pub fn metal_weighted_rows_into(&self, weights:&[[u64;2]], output:&mut [[u64;2]])->bool{
-        #[cfg(akita_fold_metal)]
-        if let (Some(packing),Some(words))=(self.fixed_fold_ntt.as_ref().and_then(|n|n.packing.as_ref()),self.shared_words()){
-            return packing.weighted_rows_into(words,weights,output);
-        }
-        let _=(weights,output);
-        false
+        let _ = (weights, output);
+        Ok(false)
     }
 
     pub(crate) const fn nonzero_coeff_len(&self) -> usize {

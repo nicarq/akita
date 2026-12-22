@@ -54,6 +54,7 @@ impl<E: Field + Ring + Unreduced> LowBasisRangeCheckProver<E> {
     }
 }
 
+/// The interface of a prover without GPU kernels, whose rounds cannot fail.
 impl<E: Field + Ring + Unreduced + Fold> EqFactoredSumcheckInstanceProver<E>
     for LowBasisRangeCheckProver<E>
 {
@@ -83,6 +84,19 @@ impl<E: Field + Ring + Unreduced + Fold> EqFactoredSumcheckInstanceProver<E>
     }
 
     fn ingest_challenge(&mut self, round: usize, r: E) {
+        self.bind_challenge(round, r)
+            .expect("CPU rounds cannot fail");
+    }
+}
+
+impl<E: Field + Ring + Unreduced + Fold> LowBasisRangeCheckProver<E> {
+    /// Bind the current round's challenge.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AkitaError::Device`] if a GPU kernel does not finish. The
+    /// prover cannot continue after an error.
+    pub(crate) fn bind_challenge(&mut self, round: usize, r: E) -> Result<(), AkitaError> {
         debug_assert_eq!(round, self.rounds_completed);
         let _span = tracing::info_span!(
             "digit_range_direct_leaf_fold",
@@ -99,10 +113,10 @@ impl<E: Field + Ring + Unreduced + Fold> EqFactoredSumcheckInstanceProver<E>
             #[cfg(akita_fold_metal)]
             LowBasisRangeImageStorage::Metal(prover) => {
                 self.split_eq.bind(r);
-                prover.bind(round + 1, r, &self.split_eq, &mut self.cached_round_poly)
+                prover.bind(round + 1, r, &self.split_eq, &mut self.cached_round_poly)?
             }
             LowBasisRangeImageStorage::OctetPrefix(prefix) => {
-                self.ingest_octet_prefix_challenge(prefix, r)
+                self.ingest_octet_prefix_challenge(prefix, r)?
             }
             LowBasisRangeImageStorage::Materialized(table) => {
                 LowBasisRangeImageStorage::Materialized(self.ingest_generic_challenge(
@@ -124,10 +138,9 @@ impl<E: Field + Ring + Unreduced + Fold> EqFactoredSumcheckInstanceProver<E>
         } else {
             self.cached_round_poly = None;
         }
+        Ok(())
     }
-}
 
-impl<E: Field + Ring + Unreduced + Fold> LowBasisRangeCheckProver<E> {
     fn ingest_generic_challenge(
         &mut self,
         mut range_image: Vec<E>,
