@@ -1,0 +1,15 @@
+[package]
+name = "akita-cuda"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+license = "Apache-2.0 OR MIT"
+description = "NVIDIA kernels for the Akita CPU backend"
+repository = "https://github.com/LayerZero-Labs/akita"
+readme = "README.md"
+
+[dependencies]
+libloading = "0.8"
+
+[lints]
+workspace = true

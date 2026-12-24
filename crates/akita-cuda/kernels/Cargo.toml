@@ -1,0 +1,12 @@
+[package]
+name = "akita-cuda-kernels"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0 OR MIT"
+description = "Akita's NVIDIA kernels, compiled to PTX by cuda-oxide"
+publish = false
+
+[workspace]
+
+[dependencies]
+cuda-device = { git = "https://github.com/NVlabs/cuda-oxide", rev = "42786cc8aaf83bbaa2dafc9eedb1a82eb366f88e" }
