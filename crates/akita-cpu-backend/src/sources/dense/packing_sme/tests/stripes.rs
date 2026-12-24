@@ -152,7 +152,7 @@ fn fixed_packing_stripes_match_scalar_products_and_zero_suffix() {
         let contract = || {
             gpu_cache.contract::<F, E, RING_D>(VARS, poly.field_coeffs(), &weights, Some(&words))
         };
-        let failed = crate::metal::fault::during("coefficient packing", contract);
+        let failed = crate::gpu::fault::during("coefficient packing", contract);
         assert!(matches!(failed, Err(AkitaError::Device(_))));
         assert_eq!(contract().unwrap(), Some(expected));
         let handle = gpu_cache.metal.get().unwrap().handle;

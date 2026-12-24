@@ -11,7 +11,7 @@ fn point(i: usize) -> E {
 }
 
 #[test]
-fn metal_rounds_match_the_cpu_and_a_failed_kernel_is_an_error() {
+fn gpu_rounds_match_the_cpu_and_a_failed_kernel_is_an_error() {
     let count = (1usize << 26) + 3;
     let mut bytes: Vec<_> = (0..(3 * count).div_ceil(8))
         .map(|i| ((i * 91 + i / 7) >> 2) as u8)
@@ -33,7 +33,7 @@ fn metal_rounds_match_the_cpu_and_a_failed_kernel_is_an_error() {
     };
     let mut cpu = make();
     let mut gpu = make();
-    gpu.metal_kernels = true;
+    gpu.gpu_kernels = true;
     for round in 0..bits {
         let polynomial = cpu.compute_round_eq_factored(round, E::zero());
         assert_eq!(
@@ -51,8 +51,8 @@ fn metal_rounds_match_the_cpu_and_a_failed_kernel_is_an_error() {
     );
 
     let mut gpu = make();
-    gpu.metal_kernels = true;
-    let failed = crate::metal::fault::during("range-check round", || {
+    gpu.gpu_kernels = true;
+    let failed = crate::gpu::fault::during("range-check round", || {
         (0..bits).try_for_each(|round| gpu.bind_challenge(round, point(bits + round)))
     });
     assert!(matches!(failed, Err(AkitaError::Device(_))), "{failed:?}");

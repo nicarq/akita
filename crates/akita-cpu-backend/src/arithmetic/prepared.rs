@@ -29,6 +29,10 @@ pub struct CpuPreparedSetup<F: Field> {
     pub(super) shared_ntt: Mutex<HashMap<NttCacheKey, Arc<ErasedCpuNttCache>>>,
     pub(super) compression_ntt: CompressionNttCache,
     ntt_i8_capacity_by_ring_d: Mutex<HashMap<usize, CrtI8CapacityProfile>>,
+    #[cfg(akita_cuda)]
+    pub(super) lookup_key: super::gpu_lookup::KeySlot,
+    #[cfg(akita_cuda)]
+    pub(super) ring_key: super::gpu_commit::KeySlot,
     #[cfg(test)]
     pub(super) ntt_slot_build_count: AtomicUsize,
 }
@@ -103,6 +107,10 @@ impl<F: Field + CanonicalEncoding> CpuPreparedSetup<F> {
             shared_ntt: Mutex::new(HashMap::new()),
             compression_ntt: CompressionNttCache::default(),
             ntt_i8_capacity_by_ring_d: Mutex::new(HashMap::new()),
+            #[cfg(akita_cuda)]
+            lookup_key: Default::default(),
+            #[cfg(akita_cuda)]
+            ring_key: Default::default(),
             #[cfg(test)]
             ntt_slot_build_count: AtomicUsize::new(0),
         }
@@ -167,7 +175,8 @@ impl<F: Field + CanonicalEncoding> CpuPreparedSetup<F> {
 
     /// Drop built shared-matrix NTT slots and return their byte footprint.
     ///
-    /// Compression transforms remain resident. Active readers keep released
+    /// Compression transforms remain resident, and so does the lookup key's copy
+    /// on an NVIDIA GPU. Active readers keep released
     /// slots alive through their `Arc`; callers that need an empty cache must
     /// invoke this at a quiescent lifecycle boundary.
     pub(crate) fn drop_built_ntt_slots(&self) -> Result<usize, AkitaError> {

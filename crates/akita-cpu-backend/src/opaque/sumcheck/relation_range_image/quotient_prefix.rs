@@ -805,7 +805,7 @@ impl<E: Field + Ring + Unreduced> CompactQuotientPrefix<E> {
         b: usize,
         live_lane_count: usize,
         coefficient_bits: usize,
-        metal_kernels: bool,
+        gpu_kernels: bool,
     ) -> Result<Option<Self>, AkitaError>
     where
         E: 'static,
@@ -901,7 +901,7 @@ impl<E: Field + Ring + Unreduced> CompactQuotientPrefix<E> {
         let mut classes = QuadClasses::new::<E>(
             witness,
             count,
-            metal_kernels && layout.packed_lanes && last_round >= 3,
+            gpu_kernels && layout.packed_lanes && last_round >= 3,
         )?;
         let scan = |task: usize, output: Option<&mut [u16]>| {
             let start = task * task_lanes;
@@ -919,7 +919,7 @@ impl<E: Field + Ring + Unreduced> CompactQuotientPrefix<E> {
                 .enumerate()
                 .map(|(task, out)| scan(task, Some(out)))
                 .reduce_with(ScanTotals::merge),
-            #[cfg(akita_fold_metal)]
+            #[cfg(akita_gpu)]
             QuadClasses::Packed { .. } => (0..live_lane_count.div_ceil(task_lanes))
                 .into_par_iter()
                 .map(|task| scan(task, None))
@@ -932,7 +932,7 @@ impl<E: Field + Ring + Unreduced> CompactQuotientPrefix<E> {
                 .enumerate()
                 .map(|(task, out)| scan(task, Some(out)))
                 .reduce(ScanTotals::merge),
-            #[cfg(akita_fold_metal)]
+            #[cfg(akita_gpu)]
             QuadClasses::Packed { .. } => (0..live_lane_count.div_ceil(task_lanes))
                 .map(|task| scan(task, None))
                 .reduce(ScanTotals::merge),
@@ -1183,11 +1183,11 @@ impl<E: Field + Ring + Unreduced> CompactQuotientPrefix<E> {
         let pair_count = self.classes.len() / (2 * G);
         let classes = match &self.classes {
             QuadClasses::Expanded(classes) => classes,
-            #[cfg(akita_fold_metal)]
+            #[cfg(akita_gpu)]
             // SAFETY: Packed construction selects Ext2<Prime64Offset59>. Each pair covers 2*G quads.
-            QuadClasses::Packed { metal, .. } => {
+            QuadClasses::Packed { gpu, .. } => {
                 return unsafe {
-                    metal.evaluate::<E, G, SKIP_LINEAR>(pair_count, lookups, eq_low, eq_high, out)
+                    gpu.evaluate::<E, G, SKIP_LINEAR>(pair_count, lookups, eq_low, eq_high, out)
                 }
             }
         };

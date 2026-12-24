@@ -1,7 +1,9 @@
 use super::*;
-use crate::metal::fault;
+use crate::gpu::fault;
+#[cfg(akita_fold_metal)]
 use std::time::Instant;
 
+#[cfg(akita_fold_metal)]
 #[test]
 fn metal_subring_fold_matches_cpu() {
     let positions = 65;
@@ -27,7 +29,6 @@ fn metal_subring_fold_matches_cpu() {
         ntt: NttKernelPlan::detect::<i32>(),
         twiddles: NttTwiddles::compute(PRIME),
         dot: dot_neon,
-        #[cfg(any(akita_packing_sme, akita_fold_metal))]
         packing: None,
     };
     let weights: Vec<_> = (0..SUBRING_D * blocks).map(|_| next_word()).collect();
@@ -44,7 +45,7 @@ fn metal_subring_fold_matches_cpu() {
             );
             let cpu_us = start.elapsed().as_micros();
             let start = Instant::now();
-            let served = cache.metal_fold(
+            let served = cache.gpu_fold(
                 cache.spectra.as_deref(),
                 &range,
                 &weights,
@@ -60,7 +61,7 @@ fn metal_subring_fold_matches_cpu() {
 }
 
 #[test]
-fn raw_metal_subring_fold_matches_precomputed_spectra() {
+fn raw_gpu_subring_fold_matches_precomputed_spectra() {
     use super::super::poly::DensePoly;
     use jolt_field::Fp64;
     use std::slice::from_ref;
@@ -100,7 +101,7 @@ fn raw_metal_subring_fold_matches_precomputed_spectra() {
             &mut cpu,
         );
         assert!(cache
-            .metal_fold(None, &range, &weights, &mut actual, Some(&words))
+            .gpu_fold(None, &range, &weights, &mut actual, Some(&words))
             .unwrap());
         assert!(actual == cpu);
     }

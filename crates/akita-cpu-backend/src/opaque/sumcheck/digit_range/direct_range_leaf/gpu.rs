@@ -1,8 +1,14 @@
 use super::*;
-use crate::metal::{completed, opened, shader};
+#[cfg(akita_cuda)]
+use crate::gpu::cuda;
+#[cfg(akita_fold_metal)]
+use crate::gpu::{completed, opened, shader};
+#[cfg(akita_fold_metal)]
 use std::ffi::{c_char, c_void};
+#[cfg(akita_fold_metal)]
 use std::ptr::NonNull;
 
+#[cfg(akita_fold_metal)]
 unsafe extern "C" {
     fn pgl_akita_quartic_open(
         source: *const c_char,
@@ -24,13 +30,17 @@ unsafe extern "C" {
     fn pgl_akita_quartic_release(handle: *mut c_void);
 }
 
+#[cfg(akita_fold_metal)]
 struct Handle(NonNull<c_void>);
 
+#[cfg(akita_fold_metal)]
 // SAFETY: Metal owns thread-safe buffers. Rust gives each prover exclusive access to its commands.
 unsafe impl Send for Handle {}
+#[cfg(akita_fold_metal)]
 // SAFETY: Shared access exposes only the last completed round polynomial.
 unsafe impl Sync for Handle {}
 
+#[cfg(akita_fold_metal)]
 impl Drop for Handle {
     fn drop(&mut self) {
         // SAFETY: The native open function returned one retained reference.
@@ -38,13 +48,28 @@ impl Drop for Handle {
     }
 }
 
-pub(super) struct MetalQuartic<E: Field> {
+/// The canonical coordinates of `values`.
+///
+/// # Safety
+///
+/// `E` is `Ext2<Prime64Offset59>`.
+#[cfg(akita_cuda)]
+unsafe fn coordinates<E>(values: &[E]) -> &[[u64; 2]] {
+    assert_eq!(size_of::<E>(), size_of::<[u64; 2]>());
+    // SAFETY: The caller names the type, whose elements are two canonical words.
+    unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), values.len()) }
+}
+
+pub(super) struct GpuQuartic<E: Field> {
+    #[cfg(akita_fold_metal)]
     handle: Handle,
+    #[cfg(akita_cuda)]
+    rounds: akita_cuda::RangeCheck,
     digits: PackedSignedDigits,
     pub(super) polynomial: OmittedConstantPoly<E>,
 }
 
-impl<E: Field + Ring + Unreduced> MetalQuartic<E> {
+impl<E: Field + Ring + Unreduced> GpuQuartic<E> {
     /// Whether the kernels serve a range check over `digits`.
     pub(super) fn serves(digits: &PackedSignedDigits, quad_values: &[E]) -> bool {
         digits.bit_width() == 3
@@ -64,6 +89,13 @@ impl<E: Field + Ring + Unreduced> MetalQuartic<E> {
             .collect();
         let high: Vec<E> = quad_values.iter().map(|&v| v * challenge).collect();
         let values: Vec<E> = (0..65536).map(|i| low[i & 255] + high[i >> 8]).collect();
+        #[cfg(akita_cuda)]
+        let rounds = cuda("range-check digits", |device| {
+            // SAFETY: DigitRangeSession selects only Ext2<Prime64Offset59>.
+            let values = unsafe { coordinates(&values) };
+            akita_cuda::RangeCheck::new(device, digits.encoded_bytes(), digits.len(), values)
+        })?;
+        #[cfg(akita_fold_metal)]
         // SAFETY: DigitRangeSession selects only Ext2<Prime64Offset59>. The handle borrows digits,
         // which stays owned until after the handle drops, and copies the 65,536 field elements.
         let handle = opened("range-check digits", unsafe {
@@ -76,7 +108,10 @@ impl<E: Field + Ring + Unreduced> MetalQuartic<E> {
         })
         .map(Handle)?;
         let mut prover = Self {
+            #[cfg(akita_fold_metal)]
             handle,
+            #[cfg(akita_cuda)]
+            rounds,
             digits: digits.clone(),
             polynomial: OmittedConstantPoly::new(Vec::new()),
         };
@@ -92,6 +127,21 @@ impl<E: Field + Ring + Unreduced> MetalQuartic<E> {
     ) -> Result<(), AkitaError> {
         let (low, high) = eq.remaining_eq_tables();
         let mut sums = [E::zero(); 4];
+        #[cfg(akita_cuda)]
+        cuda("range-check round", |_| {
+            // SAFETY: DigitRangeSession selects only Ext2<Prime64Offset59>. The kernels
+            // return canonical coordinates.
+            unsafe {
+                let [challenge] = *coordinates(&[challenge]) else {
+                    unreachable!("one challenge has one pair of coordinates")
+                };
+                let (low, high) = (coordinates(low), coordinates(high));
+                let terms = self.rounds.round(round as u32, challenge, low, high)?;
+                sums = std::mem::transmute_copy(&terms);
+            }
+            Ok(())
+        })?;
+        #[cfg(akita_fold_metal)]
         // SAFETY: Both slices describe the equality table at this round. The native call completes
         // before returning and writes exactly four canonical quadratic-extension elements.
         completed("range-check round", unsafe {
@@ -124,9 +174,18 @@ impl<E: Field + Ring + Unreduced> MetalQuartic<E> {
         self.evaluate(round, r, eq)?;
         let count = self.digits.len().div_ceil(1 << round);
         if count > 16384 {
-            return Ok(LowBasisRangeImageStorage::Metal(self));
+            return Ok(LowBasisRangeImageStorage::Gpu(self));
         }
         let mut rows = vec![E::zero(); count];
+        #[cfg(akita_cuda)]
+        cuda("range-check table", |_| {
+            // SAFETY: As above, and every canonical pair is a valid element.
+            let entries = unsafe {
+                std::slice::from_raw_parts_mut(rows.as_mut_ptr().cast::<[u64; 2]>(), count)
+            };
+            self.rounds.table(entries)
+        })?;
+        #[cfg(akita_fold_metal)]
         // SAFETY: The completed round has exactly count live elements, and owns the source buffer.
         unsafe {
             pgl_akita_quartic_export(

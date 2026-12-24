@@ -31,6 +31,8 @@ pub(crate) use digits::RunDigits;
 pub struct FieldRunPoly<F: Field> {
     num_vars: usize,
     coefficients: Coefficients<F>,
+    #[cfg(akita_cuda)]
+    gpu: crate::sources::dense::GpuSource,
 }
 
 #[derive(Debug)]
@@ -65,6 +67,8 @@ impl<F: Field> FieldRunPoly<F> {
         Ok(Self {
             num_vars,
             coefficients: Coefficients::Runs(runs),
+            #[cfg(akita_cuda)]
+            gpu: Default::default(),
         })
     }
 
@@ -85,6 +89,8 @@ impl<F: Field> FieldRunPoly<F> {
                 codes,
                 tables,
             )?),
+            #[cfg(akita_cuda)]
+            gpu: Default::default(),
         })
     }
 
@@ -103,6 +109,8 @@ impl<F: Field> FieldRunPoly<F> {
             coefficients: Coefficients::Signed(signed_span::SignedSpan::new(
                 domain, start, positive, negative, tail,
             )?),
+            #[cfg(akita_cuda)]
+            gpu: Default::default(),
         })
     }
 
@@ -144,12 +152,46 @@ impl<F: Field> FieldRunPoly<F> {
         remaining.fill(F::zero());
     }
 
-    #[cfg(akita_fold_metal)]
+    #[cfg(akita_gpu)]
     pub(crate) fn lookup_columns(&self) -> Option<columns::LookupColumns<'_, F>> {
         match &self.coefficients {
             Coefficients::Columns(columns) => Some(columns.view()),
             _ => None,
         }
+    }
+
+    /// This polynomial on the GPU, or `None` if it does not look up P64 columns.
+    #[cfg(akita_cuda)]
+    pub(crate) fn gpu_cells(&self) -> Result<Option<crate::sources::dense::GpuCells<'_>>, AkitaError>
+    where
+        F: CanonicalEncoding,
+    {
+        let Some(columns) = self.lookup_columns().filter(|columns| {
+            crate::sources::dense::is_p64::<F>() && u32::try_from(columns.end).is_ok()
+        }) else {
+            return Ok(None);
+        };
+        if columns.end == 0 {
+            return Ok(None);
+        }
+        let tables = columns
+            .tables
+            .iter()
+            .flatten()
+            .map(CanonicalEncoding::to_u64_checked)
+            .collect::<Option<Vec<u64>>>();
+        let (Some(tables), Some(first)) = (tables, columns.tables.first()) else {
+            return Ok(None);
+        };
+        self.gpu
+            .columns(akita_cuda::Columns {
+                codes: columns.codes,
+                width: columns.width,
+                tables: &tables,
+                table_len: first.len(),
+                live_cells: columns.end,
+            })
+            .map(Some)
     }
 
     pub(crate) fn constant_value(&self, range: Range<usize>) -> Option<F> {

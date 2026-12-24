@@ -6,7 +6,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 #[test]
-fn partial_shared_and_owned_keys_fold_on_metal_without_spectra() {
+fn partial_shared_and_owned_keys_fold_on_the_gpu_without_spectra() {
     const POSITIONS: usize = 64;
     const BLOCKS: usize = 513;
     let block = POSITIONS * RING_D;
@@ -20,11 +20,11 @@ fn partial_shared_and_owned_keys_fold_on_metal_without_spectra() {
     let oracle_chunks = [0..1, 1..2, 0..2];
 
     let fold =
-        |source: &DensePoly<F>, challenges: &[SparseChallenge], chunks: &[Range<usize>], metal| {
+        |source: &DensePoly<F>, challenges: &[SparseChallenge], chunks: &[Range<usize>], gpu| {
             let cache = source.fixed_fold_ntt.as_ref().unwrap();
-            assert_eq!(cache.spectra.is_none(), metal);
+            assert_eq!(cache.spectra.is_none(), gpu);
             cache
-                .fold::<RING_D>(challenges, chunks, metal, source.fold_words().as_ref())
+                .fold::<RING_D>(challenges, chunks, gpu, source.fold_words().as_ref())
                 .unwrap()
                 .expect("requested backend completes every chunk")
         };

@@ -1,5 +1,11 @@
-use super::{run, workspace_fits, LookupShape};
-use crate::metal::fault;
+#[cfg(akita_fold_metal)]
+use super::workspace_fits;
+#[cfg(akita_cuda)]
+use super::DeviceKey;
+use super::{run, LookupShape, DIGIT_BOUND, ROWS};
+#[cfg(akita_fold_metal)]
+use super::LIMBS;
+use crate::gpu::fault;
 use akita_error::AkitaError;
 use akita_params::FlatMatrix;
 use akita_types::ntt_cache::{prepare_ntt_cache, NttCacheMode};
@@ -29,15 +35,21 @@ fn mixed_lookup_matches_cpu_for_partial_odd_and_empty_ranges() {
             .collect(),
     );
     let cache = prepare_ntt_cache(
-        matrix.ring_view::<D>(3, WIDTH).unwrap(),
+        matrix.ring_view::<D>(ROWS, WIDTH).unwrap(),
         NttCacheMode::ExactNegacyclic {
             width: WIDTH,
-            rhs_abs_bound: 4096,
+            rhs_abs_bound: DIGIT_BOUND,
         },
     )
     .unwrap();
-    let view = cache.i32_limb_view().expect("two-prime limb matrix");
-    assert_eq!(view.limbs, 3);
+    #[cfg(akita_fold_metal)]
+    let key = cache.i32_limb_view().expect("two-prime limb matrix");
+    #[cfg(akita_fold_metal)]
+    assert_eq!(key.limbs, LIMBS);
+    #[cfg(akita_cuda)]
+    let key = &DeviceKey::new(matrix.ring_view::<D>(ROWS, WIDTH).unwrap(), WIDTH)
+        .unwrap()
+        .expect("two-prime limb matrix");
     let ranges = [[0, 18], [26, 5], [32, 0]];
     let shape = LookupShape {
         blocks: 3,
@@ -47,11 +59,12 @@ fn mixed_lookup_matches_cpu_for_partial_odd_and_empty_ranges() {
         column_width: 8192,
         code_count: 8192,
         live_cells: 13827,
-        primes: view.params.primes.map(|q| [q.p, q.pinv, q.mont, q.montsq]),
+        primes: key.params.primes.map(|q| [q.p, q.pinv, q.mont, q.montsq]),
     };
     let commit = || {
-        let view = cache.i32_limb_view().unwrap();
-        run::<F, D>(view, &shape, &codes.0, &lookup, &ranges)
+        #[cfg(akita_fold_metal)]
+        let key = cache.i32_limb_view().unwrap();
+        run::<F, D>(key, &shape, &codes.0, &lookup, &ranges)
     };
     let failed = fault::during("lookup commitment", commit);
     assert!(matches!(failed, Err(AkitaError::Device(_))), "{failed:?}");
@@ -77,6 +90,7 @@ fn mixed_lookup_matches_cpu_for_partial_odd_and_empty_ranges() {
     }
 }
 
+#[cfg(akita_fold_metal)]
 #[test]
 fn lookup_workspace_includes_host_and_device_tables() {
     assert!(!workspace_fits::<512>(64, 5120, 4 * 8193, 10));

@@ -7,7 +7,7 @@
 //! one transform and `R` dots per field-sized CRT prime. The field result is
 //! `sum_l 2^(b*l) * y_l`, where `y_l` is the exact integer product of limb `l`.
 
-use super::exact::{ifma52_cache_enabled, I32_TRANSFORM_DOTS, IFMA52_TRANSFORM_DOTS};
+use super::exact::{I32_TRANSFORM_DOTS, IFMA52_TRANSFORM_DOTS};
 use super::*;
 use jolt_field::{cfg_chunks, cfg_into_iter};
 
@@ -114,13 +114,14 @@ pub(super) struct LimbCandidate {
 
 impl LimbCandidate {
     /// Smallest limb split of the field whose accumulation fits two limb
-    /// primes at this width and bound, or `None` when none does.
+    /// primes at this width and bound, or `None` when none does. `ifma` selects
+    /// the 52-bit primes.
     pub(super) fn fitting<F: Field + CanonicalEncoding, const D: usize>(
         width: usize,
         rhs_abs_bound: u64,
+        ifma: bool,
     ) -> Result<Option<Self>, AkitaError> {
         let modulus_bits = u128::BITS - field_modulus::<F>()?.leading_zeros();
-        let ifma = ifma52_cache_enabled::<D>();
         let capacity = if ifma {
             CrtCapacity::from_prime_moduli([IFMA52_PRIMES[0], IFMA52_PRIMES[1]].map(u128::from))
         } else if D <= Q32_MAX_RING_D {

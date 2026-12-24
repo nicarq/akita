@@ -1,8 +1,10 @@
 //! Frequency-major cache for an immutable source with a subring fold challenge.
 
 use super::poly::FoldWords;
+#[cfg(akita_cuda)]
+use crate::gpu::cuda;
 #[cfg(akita_fold_metal)]
-use crate::metal::{completed, opened, shader};
+use crate::gpu::{completed, opened, shader};
 use crate::sources::poly_helpers::ValidatedSparseChallenges;
 use akita_algebra::ntt::butterfly::{forward_ntt, inverse_ntt};
 use akita_algebra::ntt::tables::Q64_PRIMES;
@@ -91,7 +93,19 @@ impl FixedFoldNtt {
                 "fixed fold NTT requires positions and a field of at most 64 bits".into(),
             ));
         }
-        let blocks = rings.len().div_ceil(positions);
+        let mut cache = Self::without_spectra(rings.len(), positions);
+        #[cfg(any(akita_packing_sme, akita_fold_metal))]
+        {
+            cache.packing = super::packing_sme::PackingStripes::new(rings, positions);
+        }
+        if rings.len() <= 1 << 15 {
+            cache.spectra = Some(cache.build_spectra(rings)?);
+        }
+        Ok(cache)
+    }
+
+    /// The fold of a source of `live_rings` rings, whose spectra the caller does not keep.
+    pub(super) fn without_spectra(live_rings: usize, positions: usize) -> Self {
         let dot: Dot = dot_scalar;
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         let dot = if akita_algebra::ntt::neon::use_neon_ntt() {
@@ -99,10 +113,10 @@ impl FixedFoldNtt {
         } else {
             dot
         };
-        let mut cache = Self {
+        Self {
             positions,
-            live_rings: rings.len(),
-            blocks,
+            live_rings,
+            blocks: live_rings.div_ceil(positions),
             #[cfg(akita_fold_metal)]
             metal: std::sync::OnceLock::new(),
             spectra: None,
@@ -110,12 +124,8 @@ impl FixedFoldNtt {
             ntt: NttKernelPlan::detect::<i32>(),
             dot,
             #[cfg(any(akita_packing_sme, akita_fold_metal))]
-            packing: super::packing_sme::PackingStripes::new(rings, positions),
-        };
-        if rings.len() <= 1 << 15 {
-            cache.spectra = Some(cache.build_spectra(rings)?);
+            packing: None,
         }
-        Ok(cache)
     }
 
     fn build_spectra<F: Field + CanonicalEncoding>(
@@ -170,7 +180,7 @@ impl FixedFoldNtt {
     /// Fill `output` on the GPU. Returns `false`, leaving `output` as it was,
     /// for a shape that the kernel does not serve.
     #[cfg(akita_fold_metal)]
-    fn metal_fold<const D: usize>(
+    fn gpu_fold<const D: usize>(
         &self,
         spectra: Option<&[u32]>,
         range: &Range<usize>,
@@ -299,6 +309,54 @@ impl FixedFoldNtt {
         Ok(true)
     }
 
+    /// Fill `output` on the GPU. Returns `false`, leaving `output` as it was,
+    /// for a shape that the kernel does not serve.
+    ///
+    /// The kernel transforms the source on every fold, so it needs no spectra.
+    #[cfg(akita_cuda)]
+    fn gpu_fold<const D: usize>(
+        &self,
+        _spectra: Option<&[u32]>,
+        range: &Range<usize>,
+        weights: &[i32],
+        output: &mut [[i32; D]],
+        raw_words: Option<&FoldWords<'_>>,
+    ) -> Result<bool, AkitaError> {
+        let Some(raw) = raw_words else {
+            return Ok(false);
+        };
+        if D != RING_D || range.is_empty() || range.end > self.blocks {
+            return Ok(false);
+        }
+        let shape = akita_cuda::FoldShape {
+            blocks: self.blocks,
+            begin: range.start,
+            end: range.end,
+            positions: self.positions,
+        };
+        let prime = [PRIME.p, PRIME.pinv, PRIME.mont, PRIME.montsq];
+        let tables = self
+            .twiddles
+            .negacyclic_tables()
+            .map(|table| table.map(MontCoeff::raw));
+        let weights: Vec<_> = weights
+            .iter()
+            .map(|&x| PRIME.from_canonical(x).raw())
+            .collect();
+        cuda("subring fold", |device| {
+            let uploaded;
+            let source = match raw {
+                FoldWords::Held(source) => *source,
+                _ => {
+                    uploaded = akita_cuda::Source::new(device, raw.as_slice())?;
+                    &uploaded
+                }
+            };
+            source.fold(shape, prime, &weights, &tables, output.as_flattened_mut())
+        })?;
+        Ok(true)
+    }
+
     fn fill_cpu<const D: usize>(
         &self,
         spectra: &[u32],
@@ -340,17 +398,17 @@ impl FixedFoldNtt {
         &self,
         challenges: &[SparseChallenge],
         chunks: &[Range<usize>],
-        metal_kernels: bool,
+        gpu_kernels: bool,
         raw_words: Option<&FoldWords<'_>>,
     ) -> Result<Option<Vec<Vec<[i32; D]>>>, AkitaError> {
-        #[cfg(not(akita_fold_metal))]
-        let _ = (metal_kernels, raw_words);
+        #[cfg(not(akita_gpu))]
+        let _ = (gpu_kernels, raw_words);
         let spectra = self.spectra.as_deref();
         if D != RING_D
             || (spectra.is_none()
-                && (!cfg!(akita_fold_metal)
-                    || !metal_kernels
-                    || raw_words.is_none_or(|raw| raw.as_slice().is_empty())))
+                && (!cfg!(akita_gpu)
+                    || !gpu_kernels
+                    || raw_words.is_none_or(FoldWords::is_empty)))
         {
             return Ok(None);
         }
@@ -422,9 +480,9 @@ impl FixedFoldNtt {
         let mut rows = Vec::with_capacity(chunks.len());
         for blocks in active_chunks {
             let mut part = zero_vec(width, [0i32; D])?;
-            #[cfg(akita_fold_metal)]
-            if metal_kernels
-                && self.metal_fold(spectra, &blocks, &spectrum_challenges, &mut part, raw_words)?
+            #[cfg(akita_gpu)]
+            if gpu_kernels
+                && self.gpu_fold(spectra, &blocks, &spectrum_challenges, &mut part, raw_words)?
             {
                 rows.push(part);
                 continue;
@@ -501,10 +559,10 @@ mod packing_tests;
 #[path = "../../../tests/unit/cpu_fixed_fold.rs"]
 mod cpu_tests;
 
-#[cfg(all(test, akita_fold_metal))]
-#[path = "../../../tests/unit/metal_fixed_fold.rs"]
-mod metal_tests;
+#[cfg(all(test, akita_gpu))]
+#[path = "../../../tests/unit/gpu_fixed_fold.rs"]
+mod gpu_tests;
 
-#[cfg(all(test, akita_fold_metal))]
-#[path = "../../../tests/unit/metal_key_layout.rs"]
-mod metal_key_layout_tests;
+#[cfg(all(test, akita_gpu))]
+#[path = "../../../tests/unit/gpu_key_layout.rs"]
+mod gpu_key_layout_tests;

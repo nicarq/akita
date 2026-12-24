@@ -1,12 +1,17 @@
-use crate::metal::{completed, shader};
+#[cfg(akita_cuda)]
+use crate::gpu::cuda;
+#[cfg(akita_fold_metal)]
+use crate::gpu::{completed, shader};
 use crate::sources::packed_digits::PackedSignedDigitView;
 use akita_algebra::{
     CanonicalEncoding, CrtNttParamSet, CyclotomicCrtNtt, CyclotomicRing, Field, MontCoeff,
 };
 use akita_error::AkitaError;
 use akita_types::ntt_cache::PreparedNttCache;
+#[cfg(akita_fold_metal)]
 use std::ffi::c_char;
 
+#[cfg(akita_fold_metal)]
 #[repr(C)]
 struct Shape {
     blocks: u32,
@@ -16,6 +21,7 @@ struct Shape {
     primes: [[i32; 4]; 3],
 }
 
+#[cfg(akita_fold_metal)]
 unsafe extern "C" {
     fn pgl_akita_metal_packed_commit(
         source: *const c_char,
@@ -81,12 +87,14 @@ pub(crate) fn commit<F: Field + CanonicalEncoding, const D: usize>(
     else {
         return Ok(None);
     };
+    let primes = params.primes.map(|q| [q.p, q.pinv, q.mont, q.montsq]);
+    #[cfg(akita_fold_metal)]
     let shape = Shape {
         blocks: blocks as u32,
         cols: cols as u32,
         digits: stored as u32,
         prefix_bytes: 0,
-        primes: params.primes.map(|q| [q.p, q.pinv, q.mont, q.montsq]),
+        primes,
     };
     let mut tables = Vec::with_capacity(3 * 2 * D);
     for (q, tw) in params.primes.iter().zip(&params.twiddles) {
@@ -98,19 +106,42 @@ pub(crate) fn commit<F: Field + CanonicalEncoding, const D: usize>(
         );
     }
     let mut out = vec![CyclotomicCrtNtt::<i32, 3, D>::zero(); blocks * 2];
-    // SAFETY: Each CRT ring is transparent over 3×D contiguous i32 words. The blocking
-    // command borrows the slices above and writes only the initialized output slice.
-    let status = unsafe {
-        pgl_akita_metal_packed_commit(
-            shader::FOLD.as_ptr().cast(),
-            &shape,
-            bytes.as_ptr(),
-            matrix.as_ptr().cast(),
-            tables.as_ptr(),
-            out.as_mut_ptr().cast(),
-        )
-    };
-    completed("packed commitment", status)?;
+    #[cfg(akita_cuda)]
+    {
+        // SAFETY: Each CRT ring is transparent over 3×D contiguous i32 words.
+        let (matrix, output) = unsafe {
+            (
+                std::slice::from_raw_parts(matrix.as_ptr().cast(), matrix.len() * 3 * D),
+                std::slice::from_raw_parts_mut(out.as_mut_ptr().cast(), out.len() * 3 * D),
+            )
+        };
+        let commit = akita_cuda::PackedCommit {
+            digits: bytes,
+            count: stored,
+            blocks,
+            columns: cols,
+            matrix,
+            primes,
+            tables: &tables,
+        };
+        cuda("packed commitment", |device| commit.run(device, output))?;
+    }
+    #[cfg(akita_fold_metal)]
+    {
+        // SAFETY: Each CRT ring is transparent over 3×D contiguous i32 words. The blocking
+        // command borrows the slices above and writes only the initialized output slice.
+        let status = unsafe {
+            pgl_akita_metal_packed_commit(
+                shader::FOLD.as_ptr().cast(),
+                &shape,
+                bytes.as_ptr(),
+                matrix.as_ptr().cast(),
+                tables.as_ptr(),
+                out.as_mut_ptr().cast(),
+            )
+        };
+        completed("packed commitment", status)?;
+    }
     #[cfg(feature = "parallel")]
     {
         use rayon::prelude::*;

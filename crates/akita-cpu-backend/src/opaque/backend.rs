@@ -88,7 +88,7 @@ impl<T> SetupPrefixCache<T> {
 pub struct CpuBackend<F: Field, E> {
     identity: Arc<BackendIdentity>,
     prepared: Option<Arc<CpuPreparedSetup<F>>>,
-    pub(crate) metal_kernels: bool,
+    pub(crate) gpu_kernels: bool,
     max_cached_ring_switch_elements: usize,
     /// One setup-prefix value is retained per slot for the life of this backend.
     /// Overlapping cold acquisitions may derive duplicate candidates without waiting.
@@ -122,11 +122,11 @@ impl<F: Field, E> CpuBackend<F, E> {
     ///
     /// The shape of an operation decides whether a kernel serves it. An
     /// operation whose kernel does not finish returns [`AkitaError::Device`].
-    pub fn with_metal_kernels(&self, _opened: crate::MetalKernels) -> Self {
+    pub fn with_gpu_kernels(&self, _opened: crate::GpuKernels) -> Self {
         Self {
             identity: self.identity.clone(),
             prepared: self.prepared.clone(),
-            metal_kernels: true,
+            gpu_kernels: true,
             max_cached_ring_switch_elements: self.max_cached_ring_switch_elements,
             setup_prefix_cache: self.setup_prefix_cache.clone(),
             setup_prefix_inner_rows: self.setup_prefix_inner_rows.clone(),
@@ -154,7 +154,7 @@ impl<F: Field, E> CpuBackend<F, E> {
         Ok(Self {
             identity: BackendIdentity::new(digest)?,
             prepared: Some(Arc::new(CpuPreparedSetup::new(expanded))),
-            metal_kernels: false,
+            gpu_kernels: false,
             max_cached_ring_switch_elements,
             setup_prefix_cache: Arc::default(),
             setup_prefix_inner_rows: Arc::default(),
@@ -317,7 +317,7 @@ impl<F: Field, E> CpuBackend<F, E> {
         Ok(Self {
             identity: BackendIdentity::new([0; 32])?,
             prepared: None,
-            metal_kernels: false,
+            gpu_kernels: false,
             max_cached_ring_switch_elements,
             setup_prefix_cache: Arc::default(),
             setup_prefix_inner_rows: Arc::default(),

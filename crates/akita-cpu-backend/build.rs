@@ -7,8 +7,15 @@ const SOURCE: &str = "src/sources/dense/packing_sme.c";
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(akita_packing_sme)");
     println!("cargo:rustc-check-cfg=cfg(akita_fold_metal)");
+    println!("cargo:rustc-check-cfg=cfg(akita_cuda)");
+    println!("cargo:rustc-check-cfg=cfg(akita_gpu)");
     println!("cargo:rerun-if-changed={SOURCE}");
-    if env::var("TARGET").as_deref() != Ok("aarch64-apple-darwin") {
+    let target = env::var("TARGET").unwrap_or_default();
+    if target == "x86_64-unknown-linux-gnu" && env::var_os("CARGO_FEATURE_CUDA").is_some() {
+        println!("cargo:rustc-cfg=akita_cuda");
+        println!("cargo:rustc-cfg=akita_gpu");
+    }
+    if target != "aarch64-apple-darwin" {
         return;
     }
 
@@ -78,6 +85,7 @@ fn main() {
     }
     if compiled && archive.status().is_ok_and(|s| s.success()) {
         println!("cargo:rustc-cfg=akita_fold_metal");
+        println!("cargo:rustc-cfg=akita_gpu");
         println!("cargo:rustc-link-search=native={}", directory.display());
         println!("cargo:rustc-link-lib=static=pgl_akita_fold_metal");
         println!("cargo:rustc-link-lib=framework=Foundation");

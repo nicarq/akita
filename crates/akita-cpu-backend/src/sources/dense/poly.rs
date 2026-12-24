@@ -70,6 +70,8 @@ pub struct DensePoly<F: Field> {
     nonzero_coeff_len: usize,
     digit_cache: OnceLock<DenseDigitCache>,
     pub(super) fixed_fold_ntt: Option<Arc<FixedFoldNtt>>,
+    #[cfg(akita_cuda)]
+    gpu: super::GpuSource,
 }
 
 // Setup-prefix polynomials retain a bounded view of the backend's single setup.
@@ -95,6 +97,8 @@ impl<F: Field + Clone> Clone for DensePoly<F> {
             nonzero_coeff_len: self.nonzero_coeff_len,
             digit_cache: OnceLock::new(),
             fixed_fold_ntt: self.fixed_fold_ntt.clone(),
+            #[cfg(akita_cuda)]
+            gpu: self.gpu.clone(),
         }
     }
 }
@@ -153,35 +157,6 @@ impl<F: Field> DensePoly<F> {
             DenseCoefficients::SharedCanonicalWords { words, .. } => Some(words),
             _ => None,
         }
-    }
-
-    /// Fold the equal-length rows of this prepared canonical P64 source on the
-    /// GPU, with one pair of weights per row, into canonical coordinate pairs.
-    ///
-    /// Returns `false`, leaving `output` as it was, for a source without a
-    /// packing key or a shape that the kernel does not serve.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AkitaError::Device`] if the kernel does not finish.
-    pub fn metal_weighted_rows_into(
-        &self,
-        _opened: crate::MetalKernels,
-        weights: &[[u64; 2]],
-        output: &mut [[u64; 2]],
-    ) -> Result<bool, AkitaError> {
-        #[cfg(akita_fold_metal)]
-        if let (Some(packing), Some(words)) = (
-            self.fixed_fold_ntt
-                .as_ref()
-                .and_then(|cache| cache.packing.as_ref()),
-            self.shared_words(),
-        ) {
-            return packing.weighted_rows_into(words, weights, output);
-        }
-        #[cfg(not(akita_fold_metal))]
-        let _ = (weights, output);
-        Ok(false)
     }
 
     pub(crate) const fn nonzero_coeff_len(&self) -> usize {
@@ -278,6 +253,8 @@ impl<const P: u64> DensePoly<Fp64<P>> {
             nonzero_coeff_len,
             digit_cache: OnceLock::new(),
             fixed_fold_ntt: None,
+            #[cfg(akita_cuda)]
+            gpu: Default::default(),
         })
     }
 }
@@ -285,6 +262,8 @@ impl<const P: u64> DensePoly<Fp64<P>> {
 pub(super) enum FoldWords<'a> {
     Shared(&'a Arc<Vec<u64>>),
     Borrowed(&'a [u64]),
+    #[cfg(akita_cuda)]
+    Held(&'a akita_cuda::Source),
 }
 
 impl<'a> FoldWords<'a> {
@@ -292,11 +271,70 @@ impl<'a> FoldWords<'a> {
         match self {
             Self::Shared(words) => words.as_slice(),
             Self::Borrowed(words) => words,
+            #[cfg(akita_cuda)]
+            Self::Held(_) => &[],
         }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        #[cfg(akita_cuda)]
+        if let Self::Held(_) = self {
+            return false;
+        }
+        self.as_slice().is_empty()
     }
 }
 
 impl<F: Field + CanonicalEncoding> DensePoly<F> {
+    /// Fold the equal-length rows of this prepared canonical P64 source on the
+    /// GPU, with one pair of weights per row, into canonical coordinate pairs.
+    ///
+    /// Returns `false`, leaving `output` as it was, for a source without a
+    /// packing key or a shape that the kernel does not serve.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AkitaError::Device`] if the kernel does not finish.
+    pub fn gpu_weighted_rows_into(
+        &self,
+        _opened: crate::GpuKernels,
+        weights: &[[u64; 2]],
+        output: &mut [[u64; 2]],
+    ) -> Result<bool, AkitaError> {
+        #[cfg(akita_cuda)]
+        if let Some(words) = self.shared_words().filter(|words| {
+            super::is_p64::<F>()
+                && !output.is_empty()
+                && weights.len().checked_mul(output.len()) == Some(words.len())
+                && weights.iter().flatten().all(|&weight| weight < u64::MAX - 58)
+        }) {
+            let cells = self.gpu.words(words, self.nonzero_coeff_len)?;
+            cells.weighted_rows_into(weights, output)?;
+            return Ok(true);
+        }
+        #[cfg(akita_fold_metal)]
+        if let (Some(packing), Some(words)) = (
+            self.fixed_fold_ntt
+                .as_ref()
+                .and_then(|cache| cache.packing.as_ref()),
+            self.shared_words(),
+        ) {
+            return packing.weighted_rows_into(words, weights, output);
+        }
+        #[cfg(not(akita_gpu))]
+        let _ = (weights, output);
+        Ok(false)
+    }
+
+    /// This polynomial on the GPU, or `None` if it does not share P64 words.
+    #[cfg(akita_cuda)]
+    pub(crate) fn gpu_cells(&self) -> Result<Option<super::GpuCells<'_>>, AkitaError> {
+        self.shared_words()
+            .filter(|_| super::is_p64::<F>() && self.nonzero_coeff_len != 0)
+            .map(|words| self.gpu.words(words, self.nonzero_coeff_len))
+            .transpose()
+    }
+
     pub(super) fn fold_words(&self) -> Option<FoldWords<'_>> {
         if F::CHALLENGE_SET_LIMBS != [u64::MAX - 58, 0, 0, 0] {
             return None;
@@ -355,6 +393,8 @@ impl<F: Field + CanonicalEncoding> DensePoly<F> {
             nonzero_coeff_len: len,
             digit_cache: OnceLock::new(),
             fixed_fold_ntt: None,
+            #[cfg(akita_cuda)]
+            gpu: Default::default(),
         })
     }
 
@@ -400,6 +440,8 @@ impl<F: Field + CanonicalEncoding> DensePoly<F> {
             nonzero_coeff_len,
             digit_cache: OnceLock::new(),
             fixed_fold_ntt: None,
+            #[cfg(akita_cuda)]
+            gpu: Default::default(),
         })
     }
 
@@ -433,6 +475,8 @@ impl<F: Field + CanonicalEncoding> DensePoly<F> {
             nonzero_coeff_len,
             digit_cache: OnceLock::new(),
             fixed_fold_ntt: None,
+            #[cfg(akita_cuda)]
+            gpu: Default::default(),
         })
     }
 
@@ -471,6 +515,8 @@ impl<F: Field + CanonicalEncoding> DensePoly<F> {
             nonzero_coeff_len,
             digit_cache: OnceLock::new(),
             fixed_fold_ntt: None,
+            #[cfg(akita_cuda)]
+            gpu: Default::default(),
         })
     }
 

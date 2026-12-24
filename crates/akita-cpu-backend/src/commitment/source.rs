@@ -361,6 +361,15 @@ pub(crate) trait DenseCoefficientSource<F: Field>: Send + Sync {
     fn nonzero_coefficient_len(&self) -> usize {
         self.coefficients().len()
     }
+
+    /// The coefficients on the GPU, or `None` for a source that does not keep them there.
+    #[cfg(akita_cuda)]
+    fn gpu_cells(&self) -> Result<Option<crate::sources::dense::GpuCells<'_>>, AkitaError>
+    where
+        F: CanonicalEncoding,
+    {
+        Ok(None)
+    }
 }
 
 /// Borrowed dense source representation.

@@ -676,7 +676,7 @@ impl<'a> PackedSignedDigitView<'a> {
         }
     }
 
-    #[cfg(akita_fold_metal)]
+    #[cfg(akita_gpu)]
     pub(crate) fn three_bit_payload(self) -> Option<(usize, &'a [u8])> {
         let stored = self.stored_len.saturating_sub(self.start).min(self.len);
         if self.bit_width != 3 {

@@ -6,9 +6,9 @@ use jolt_field::Field;
 /// packed witness by the GPU.
 pub(super) enum QuadClasses {
     Expanded(Vec<u16>),
-    #[cfg(akita_fold_metal)]
+    #[cfg(akita_gpu)]
     Packed {
-        metal: metal::MetalLookup,
+        gpu: packed::GpuLookup,
         witness: PackedSignedDigits,
     },
 }
@@ -17,10 +17,10 @@ impl QuadClasses {
     pub(super) fn new<E: Field + 'static>(
         witness: &PackedSignedDigits,
         count: usize,
-        metal_kernels: bool,
+        gpu_kernels: bool,
     ) -> Result<Self, AkitaError> {
-        #[cfg(akita_fold_metal)]
-        if metal_kernels
+        #[cfg(akita_gpu)]
+        if gpu_kernels
             && (1 << 20..=1 << 31).contains(&count)
             && std::any::TypeId::of::<E>()
                 == std::any::TypeId::of::<jolt_field::Ext2<jolt_field::Prime64Offset59>>()
@@ -28,24 +28,24 @@ impl QuadClasses {
         {
             return Ok(Self::Packed {
                 // SAFETY: This variant retains the immutable witness and drops the handle first.
-                metal: unsafe { metal::MetalLookup::new(witness.encoded_bytes()) }?,
+                gpu: unsafe { packed::GpuLookup::new(witness.encoded_bytes()) }?,
                 witness: witness.clone(),
             });
         }
-        #[cfg(not(akita_fold_metal))]
-        let _ = (witness, metal_kernels);
+        #[cfg(not(akita_gpu))]
+        let _ = (witness, gpu_kernels);
         Ok(Self::Expanded(vec![0; count]))
     }
 
     pub(super) fn len(&self) -> usize {
         match self {
             Self::Expanded(classes) => classes.len(),
-            #[cfg(akita_fold_metal)]
+            #[cfg(akita_gpu)]
             Self::Packed { witness, .. } => witness.len() / 4,
         }
     }
 }
 
-#[cfg(akita_fold_metal)]
-#[path = "packed_lookup_metal.rs"]
-mod metal;
+#[cfg(akita_gpu)]
+#[path = "packed_lookup_gpu.rs"]
+mod packed;

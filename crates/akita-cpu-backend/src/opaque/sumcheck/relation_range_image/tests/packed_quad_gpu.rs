@@ -1,6 +1,6 @@
 use super::super::super::packed_quad_rounds::{inputs, witness_classes, E};
-use super::MetalLookup;
-use crate::metal::fault;
+use super::GpuLookup;
+use crate::gpu::fault;
 use crate::opaque::sumcheck::relation_range_image::{
     PreparedProverLinearTerms, RelationRangeImageProver, RelationWeightFactorization,
     RelationWeightOracle,
@@ -9,6 +9,7 @@ use crate::sources::packed_digits::PackedSignedDigits;
 use akita_error::AkitaError;
 use jolt_field::{One, Zero};
 
+#[cfg(akita_fold_metal)]
 unsafe extern "C" {
     fn pgl_akita_quad_lookup_buffers_fit(
         limit: usize,
@@ -18,6 +19,7 @@ unsafe extern "C" {
     ) -> i32;
 }
 
+#[cfg(akita_fold_metal)]
 #[test]
 fn oversized_metal_buffers_are_refused() {
     let page = 16_384;
@@ -35,7 +37,7 @@ fn oversized_metal_buffers_are_refused() {
     assert!(!fits(usize::MAX, 0));
 }
 
-fn check<const G: usize, const SKIP: bool>(handle: &MetalLookup, classes: &[u16]) {
+fn check<const G: usize, const SKIP: bool>(handle: &GpuLookup, classes: &[u16]) {
     let pairs = classes.len() / (2 * G);
     let (table, low, high) = inputs::<G>(pairs);
     let mut expected = vec![E::zero(); 2 * pairs];
@@ -58,8 +60,7 @@ fn check<const G: usize, const SKIP: bool>(handle: &MetalLookup, classes: &[u16]
 }
 
 #[test]
-#[ignore = "requires a Metal device with 32-wide SIMD groups"]
-fn metal_packed_quad_norms_and_materialization_match_the_cpu() {
+fn gpu_packed_quad_norms_and_materialization_match_the_cpu() {
     let (packed, classes) = witness_classes();
     let bytes = packed.encoded_bytes();
     let mut allocation = vec![0; bytes.len() + 65_536];
@@ -67,7 +68,7 @@ fn metal_packed_quad_norms_and_materialization_match_the_cpu() {
     let raw = &mut allocation[begin..begin + bytes.len()];
     raw.copy_from_slice(bytes);
     // SAFETY: The source allocation outlives the handle and stays immutable after registration.
-    let handle = unsafe { MetalLookup::new(raw) }.expect("Metal lookup unavailable");
+    let handle = unsafe { GpuLookup::new(raw) }.expect("GPU lookup unavailable");
     check::<2, false>(&handle, &classes);
     check::<2, true>(&handle, &classes);
     check::<4, false>(&handle, &classes);
@@ -84,7 +85,7 @@ fn challenge(round: usize) -> E {
     E::one() + inputs::<1>(1).0[round]
 }
 
-fn prover(metal_kernels: bool) -> RelationRangeImageProver<E> {
+fn prover(gpu_kernels: bool) -> RelationRangeImageProver<E> {
     let digits = (0..1usize << ROUNDS)
         .map(|i| ((i * 29 + i / 31) % 8) as i8 - 4)
         .collect();
@@ -106,13 +107,13 @@ fn prover(metal_kernels: bool) -> RelationRangeImageProver<E> {
         E::zero(),
         PreparedProverLinearTerms::zero(1 << LANE_BITS, 1 << COEFFICIENT_BITS),
         None,
-        metal_kernels,
+        gpu_kernels,
     )
     .unwrap()
 }
 
 #[test]
-fn metal_rounds_match_the_cpu_and_a_failed_kernel_is_an_error() {
+fn gpu_rounds_match_the_cpu_and_a_failed_kernel_is_an_error() {
     let (mut cpu, mut gpu) = (prover(false), prover(true));
     for round in 0..ROUNDS {
         assert_eq!(

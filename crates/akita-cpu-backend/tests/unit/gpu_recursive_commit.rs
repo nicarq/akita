@@ -1,20 +1,20 @@
-use super::metal_packed;
-use crate::metal::fault;
+use super::gpu_packed;
+use crate::gpu::fault;
 use crate::opaque::{ComputeBackendSetup, CpuBackend};
 use crate::sources::packed_digits::PackedSignedDigits;
-use crate::{AkitaProverSetup, MetalKernels};
+use crate::{AkitaProverSetup, GpuKernels};
 use akita_error::AkitaError;
 use akita_params::SetupMatrixCapacity;
 use akita_types::{NttCacheKey, NttTransformDomain};
 use jolt_field::Prime64Offset59 as F;
 
 #[test]
-fn metal_recursive_commit_matches_two_cpu_rows_and_pads_the_tail() {
+fn gpu_recursive_commit_matches_two_cpu_rows_and_pads_the_tail() {
     const D: usize = 512;
     const COLS: usize = 2048;
     const BLOCKS: usize = 17;
     let cpu = CpuBackend::<F, F>::for_arithmetic_tests();
-    let gpu = cpu.with_metal_kernels(MetalKernels::open().unwrap());
+    let gpu = cpu.with_gpu_kernels(GpuKernels::open().unwrap());
     let setup = AkitaProverSetup::generate_with_capacity(
         8,
         1,
@@ -41,11 +41,11 @@ fn metal_recursive_commit_matches_two_cpu_rows_and_pads_the_tail() {
     let key = NttCacheKey::from_matrix_shape(D, 2, COLS, NttTransformDomain::Negacyclic).unwrap();
     let direct = prepared
         .with_shared_ntt::<D, _>(key, |slot| {
-            metal_packed::commit::<F, D>(slot, digits, COLS, BLOCKS)
+            gpu_packed::commit::<F, D>(slot, digits, COLS, BLOCKS)
         })
         .unwrap();
     assert_eq!(
-        direct.expect("Metal dispatched the two-row commitment"),
+        direct.expect("the GPU dispatched the two-row commitment"),
         expected
     );
 }

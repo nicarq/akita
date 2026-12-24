@@ -1,7 +1,10 @@
 use akita_error::AkitaError;
+use jolt_field::solinas::parallel::*;
 use jolt_field::Field;
 use std::ops::Range;
 use std::sync::Arc;
+
+const CODES_PER_TASK: usize = 1 << 18;
 
 #[derive(Debug)]
 pub(super) struct CodeColumns<F> {
@@ -12,7 +15,7 @@ pub(super) struct CodeColumns<F> {
     end: usize,
 }
 
-#[cfg(akita_fold_metal)]
+#[cfg(akita_gpu)]
 pub(crate) struct LookupColumns<'a, F> {
     pub codes: &'a [u16],
     pub used: &'a [u16],
@@ -22,7 +25,7 @@ pub(crate) struct LookupColumns<'a, F> {
 }
 
 impl<F: Field> CodeColumns<F> {
-    #[cfg(akita_fold_metal)]
+    #[cfg(akita_gpu)]
     pub(super) fn view(&self) -> LookupColumns<'_, F> {
         LookupColumns {
             codes: &self.codes,
@@ -53,13 +56,27 @@ impl<F: Field> CodeColumns<F> {
                 "invalid field lookup shape".into(),
             ));
         }
-        let mut seen = vec![false; table_len];
-        for &code in codes.iter().filter(|&&code| code != u16::MAX) {
-            let flag = seen.get_mut(usize::from(code)).ok_or_else(|| {
-                AkitaError::InvalidInput("field lookup index out of range".into())
-            })?;
-            *flag = true;
-        }
+        let seen = cfg_try_fold_reduce!(
+            0..codes.len().div_ceil(CODES_PER_TASK),
+            || vec![false; table_len],
+            |mut seen, task| {
+                let first = task * CODES_PER_TASK;
+                let task = &codes[first..codes.len().min(first + CODES_PER_TASK)];
+                for &code in task.iter().filter(|&&code| code != u16::MAX) {
+                    let flag = seen.get_mut(usize::from(code)).ok_or_else(|| {
+                        AkitaError::InvalidInput("field lookup index out of range".into())
+                    })?;
+                    *flag = true;
+                }
+                Ok(seen)
+            },
+            |mut left, right| {
+                for (left, right) in left.iter_mut().zip(right) {
+                    *left |= right;
+                }
+                Ok(left)
+            }
+        )?;
         let used = seen
             .into_iter()
             .enumerate()

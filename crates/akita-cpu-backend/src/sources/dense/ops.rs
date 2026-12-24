@@ -39,9 +39,28 @@ where
         num_positions_per_block: usize,
         num_digits: usize,
         log_basis: u32,
-        metal_kernels: bool,
+        gpu_kernels: bool,
     ) -> Result<Vec<DecomposeFoldWitness>, AkitaError> {
         validate_digit_shape(num_digits, log_basis)?;
+        #[cfg(akita_cuda)]
+        if let Some(cells) = gpu_kernels
+            .then(|| self.gpu_cells())
+            .transpose()?
+            .flatten()
+        {
+            let shape = DigitShape {
+                num_digits,
+                log_basis,
+            };
+            if let Some(rows) =
+                cells.fold::<D>(challenges, chunk_ranges, num_positions_per_block, shape)?
+            {
+                return Ok(rows
+                    .into_iter()
+                    .map(DecomposeFoldWitness::from_centered_rows)
+                    .collect());
+            }
+        }
         if let Some(cache) = self.fixed_fold_ntt.as_ref().filter(|cache| {
             cache.positions() == num_positions_per_block
                 && num_digits == fixed_fold_ntt::DIGITS
@@ -50,7 +69,7 @@ where
             if let Some(rows) = cache.fold::<D>(
                 challenges,
                 chunk_ranges,
-                metal_kernels,
+                gpu_kernels,
                 self.fold_words().as_ref(),
             )? {
                 return Ok(rows
@@ -171,7 +190,7 @@ where
         num_positions_per_block: usize,
         num_digits: usize,
         log_basis: u32,
-        metal_kernels: bool,
+        gpu_kernels: bool,
     ) -> Result<DecomposeFoldWitness, AkitaError> {
         self.decompose_fold_chunked::<D>(
             challenges,
@@ -179,7 +198,7 @@ where
             num_positions_per_block,
             num_digits,
             log_basis,
-            metal_kernels,
+            gpu_kernels,
         )?
         .into_iter()
         .next()

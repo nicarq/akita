@@ -12,7 +12,7 @@ use jolt_field::{CanonicalEncoding, ExtField, Field};
 use super::fixed_fold_ntt::RING_D;
 use crate::arithmetic::coefficient_packing::FusedPackingWeights;
 #[cfg(akita_fold_metal)]
-use crate::metal::{completed, opened, shader};
+use crate::gpu::{completed, opened, shader};
 use crate::opaque::SubringCoefficientPackingPlan;
 
 const Q: u64 = u64::MAX - 58;
@@ -458,7 +458,7 @@ fn retained_row_output_replaces_every_previous_challenge() {
     assert!(!key
         .weighted_rows_into(&source, &[[Q, 1]; 17], &mut output)
         .unwrap());
-    let failed = crate::metal::fault::during("row fold", || {
+    let failed = crate::gpu::fault::during("row fold", || {
         key.weighted_rows_into(&source, &[[1, 0]; 17], &mut output)
     });
     assert!(matches!(failed, Err(AkitaError::Device(_))), "{failed:?}");

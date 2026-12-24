@@ -1,8 +1,9 @@
-//! Opening the Metal kernels and reporting a kernel that did not finish.
+//! Opening the GPU kernels and reporting a kernel that did not finish.
 //!
-//! A backend with Metal kernels runs the same operations on the GPU for every
-//! proof of one shape. A kernel that does not finish is an
-//! [`AkitaError::Device`]; the CPU never repeats its work.
+//! A build has Metal kernels, CUDA kernels or none. A backend with GPU kernels
+//! runs the same operations on the GPU for every proof of one shape. A kernel
+//! that does not finish is an [`AkitaError::Device`]; the CPU never repeats its
+//! work.
 
 use akita_error::AkitaError;
 
@@ -28,17 +29,17 @@ pub(crate) mod shader {
     );
 }
 
-/// Evidence that this process opened the GPU and compiled every Metal kernel.
+/// Evidence that this process opened the GPU and compiled every kernel.
 #[derive(Clone, Copy, Debug)]
-pub struct MetalKernels(());
+pub struct GpuKernels(());
 
-impl MetalKernels {
+impl GpuKernels {
     /// Open the GPU and compile the kernels. The process keeps both, so later
     /// calls only check them.
     ///
     /// # Errors
     ///
-    /// Returns [`AkitaError::Device`] if this build has no Metal kernels or the
+    /// Returns [`AkitaError::Device`] if this build has no GPU kernels or the
     /// host has no GPU that runs them.
     pub fn open() -> Result<Self, AkitaError> {
         #[cfg(akita_fold_metal)]
@@ -65,8 +66,13 @@ impl MetalKernels {
             }
             Ok(Self(()))
         }
-        #[cfg(not(akita_fold_metal))]
-        Err(AkitaError::Device("this build has no Metal kernels".into()))
+        #[cfg(akita_cuda)]
+        {
+            akita_cuda::Cuda::open().map_err(|error| AkitaError::Device(error.to_string()))?;
+            Ok(Self(()))
+        }
+        #[cfg(not(akita_gpu))]
+        Err(AkitaError::Device("this build has no GPU kernels".into()))
     }
 }
 
@@ -83,6 +89,23 @@ pub(crate) fn completed(kernel: &'static str, status: i32) -> Result<(), AkitaEr
     Ok(())
 }
 
+/// Run a CUDA operation on the GPU that [`GpuKernels::open`] opened.
+#[cfg(akita_cuda)]
+pub(crate) fn cuda<T>(
+    kernel: &'static str,
+    run: impl FnOnce(&'static akita_cuda::Cuda) -> Result<T, akita_cuda::CudaError>,
+) -> Result<T, AkitaError> {
+    #[cfg(test)]
+    if fault::hits(kernel) {
+        return Err(AkitaError::Device(format!(
+            "CUDA did not finish the {kernel}"
+        )));
+    }
+    akita_cuda::Cuda::open()
+        .and_then(run)
+        .map_err(|error| AkitaError::Device(format!("CUDA did not finish the {kernel}: {error}")))
+}
+
 /// Check the handle that a native constructor returned.
 #[cfg(akita_fold_metal)]
 pub(crate) fn opened(
@@ -93,7 +116,7 @@ pub(crate) fn opened(
         .ok_or_else(|| AkitaError::Device(format!("Metal could not hold the {resource}")))
 }
 
-#[cfg(all(test, akita_fold_metal))]
+#[cfg(all(test, akita_gpu))]
 pub(crate) mod fault {
     use std::cell::Cell;
 

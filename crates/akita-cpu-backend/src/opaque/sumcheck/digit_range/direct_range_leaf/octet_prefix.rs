@@ -697,10 +697,10 @@ impl<E: Field + Ring + Unreduced> LowBasisRangeCheckProver<E> {
                 quad_values,
                 weights,
             } => {
-                #[cfg(akita_fold_metal)]
-                if self.metal_kernels && metal::MetalQuartic::serves(&source, &quad_values) {
-                    return metal::MetalQuartic::start(&source, &quad_values, r, &self.split_eq)
-                        .map(LowBasisRangeImageStorage::Metal);
+                #[cfg(akita_gpu)]
+                if self.gpu_kernels && gpu::GpuQuartic::serves(&source, &quad_values) {
+                    return gpu::GpuQuartic::start(&source, &quad_values, r, &self.split_eq)
+                        .map(LowBasisRangeImageStorage::Gpu);
                 }
                 DirectRangePrefixState::Round3 {
                     octet_terms: octet_class_terms(&self.range_poly, &quad_values, r),
