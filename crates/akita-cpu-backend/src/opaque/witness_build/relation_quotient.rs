@@ -473,26 +473,31 @@ where
         ));
     }
 
+    let mut store_row = |index: usize, row| {
+        let slot = result.get_mut(index).ok_or_else(|| {
+            AkitaError::Internal("relation quotient output slot is missing".into())
+        })?;
+        if slot.replace(row).is_some() {
+            return Err(AkitaError::Internal(
+                "relation quotient output slot is already populated".into(),
+            ));
+        }
+        Ok(())
+    };
+
     // Every group owns a native consistency/A/B block. The shared D tail is
     // level-owned and follows all group blocks.
     let mut y_offset = 0usize;
-
-    let mut jobs = Vec::with_capacity(order.len());
-    for (&group_index, rows) in order.iter().zip(&rhs_layout.groups) {
-        let start = y_offset;
-        let dims = rows.role_dims;
-        let b_rows = rows.logical_b_rows()?;
-        y_offset = rows.n_a.checked_mul(dims.d_a())
-            .and_then(|n| n.checked_add(rows.opening_geometry.physical_coefficient_width()))
-            .and_then(|n| n.checked_add(b_rows.checked_mul(dims.d_b())?))
-            .and_then(|n| start.checked_add(n))
-            .ok_or_else(|| AkitaError::Internal("relation group RHS extent overflow".into()))?;
-        jobs.push((group_index, rows, start, y_offset));
-    }
-    let compute = |&(group_index, group_rows, mut y_offset, expected_end): &(usize, &akita_params::RelationGroupRows, usize, usize)| {
-        let mut outputs = Vec::new();
-        let begin = std::time::Instant::now();
+    for (&group_index, group_rows) in order.iter().zip(&rhs_layout.groups) {
         let group_dims = group_rows.role_dims;
+        let b_rows = group_rows.logical_b_rows()?;
+        let expected_end = group_rows
+            .n_a
+            .checked_mul(group_dims.d_a())
+            .and_then(|n| n.checked_add(group_rows.opening_geometry.physical_coefficient_width()))
+            .and_then(|n| n.checked_add(b_rows.checked_mul(group_dims.d_b())?))
+            .and_then(|n| y_offset.checked_add(n))
+            .ok_or_else(|| AkitaError::Internal("relation group RHS extent overflow".into()))?;
         let group = groups.get(group_index).ok_or_else(|| {
             AkitaError::Internal("canonical relation quotient group is missing".into())
         })?;
@@ -654,8 +659,7 @@ where
                 compute_group_a_relation_quotients::<F, O, D_A>(opening_ctx, group, group_opening)
             }
         )?;
-        outputs.push((consistency_row, consistency_quotient));
-        let a_elapsed = begin.elapsed();
+        store_row(consistency_row, consistency_quotient)?;
 
         let a_range = lp.a_row_range(opening_batch, group_index)?;
         if a_range.len() != n_a || a_quotients.len() != n_a {
@@ -665,7 +669,7 @@ where
             ));
         }
         for (row_idx, quotient) in a_range.zip(a_quotients) {
-            outputs.push((row_idx, quotient));
+            store_row(row_idx, quotient)?;
         }
 
         y_offset = y_offset
@@ -768,41 +772,23 @@ where
                 }
                 for (commit_idx, row_idx) in b_range.clone().enumerate() {
                     let reduced = ring_from_flat_y::<F, D_B>(&recomposed_b, commit_idx * D_B)?;
-                    outputs.push((row_idx, RelationQuotientOutput::row_from_ring(
-                        quotient_from_cyclic_and_reduced(
-                            b_cyclic.get(commit_idx).ok_or_else(|| {
-                                AkitaError::Internal(
-                                    "B-relation cyclic row for the commitment is missing".into(),
-                                )
-                            })?,
-                            &reduced,
-                        ),
-                    )?));
+                    let cyclic = b_cyclic.get(commit_idx).ok_or_else(|| {
+                        AkitaError::Internal(
+                            "B-relation cyclic row for the commitment is missing".into(),
+                        )
+                    })?;
+                    let quotient = quotient_from_cyclic_and_reduced(cyclic, &reduced);
+                    store_row(row_idx, RelationQuotientOutput::row_from_ring(quotient)?)?;
                 }
                 Ok::<(), AkitaError>(())
             }
         )?;
         if b_end != expected_end {
-            return Err(AkitaError::Internal("relation quotient group RHS end disagrees with layout".into()));
+            return Err(AkitaError::Internal(
+                "relation quotient group RHS end disagrees with layout".into(),
+            ));
         }
-        if std::env::var_os("PGL_BUILD_LAPS").is_some() {
-            eprintln!("QUOTIENT_GROUP groups={} group={} a_us={} b_us={}", order.len(), group_index, a_elapsed.as_micros(), begin.elapsed().saturating_sub(a_elapsed).as_micros());
-        }
-        Ok(outputs)
-    };
-    #[cfg(feature = "parallel")]
-    let groups_out: Result<Vec<_>, _> = if jobs.len() > 1 && std::env::var_os("PGL_GROUP_QUOTIENTS").is_some() {
-        jobs.par_iter().map(compute).collect()
-    } else {
-        jobs.iter().map(compute).collect()
-    };
-    #[cfg(not(feature = "parallel"))]
-    let groups_out: Result<Vec<_>, _> = jobs.iter().map(compute).collect();
-    for (index, row) in groups_out?.into_iter().flatten() {
-        let slot = result.get_mut(index).ok_or_else(|| AkitaError::Internal("relation quotient output slot is missing".into()))?;
-        if slot.replace(row).is_some() {
-            return Err(AkitaError::Internal("relation quotient output slot is already populated".into()));
-        }
+        y_offset = b_end;
     }
 
     if n_d_active != 0 {
