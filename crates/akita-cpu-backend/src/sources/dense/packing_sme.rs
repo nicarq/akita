@@ -410,32 +410,56 @@ impl PackingStripes {
 #[path = "packing_sme/tests/stripes.rs"]
 mod tests;
 
-#[cfg(all(test,akita_fold_metal))]
+#[cfg(all(test, akita_fold_metal))]
 #[test]
-fn retained_row_output_replaces_every_previous_challenge(){
-    let cells=65536;
-    let source=std::sync::Arc::new((0..17*cells).map(|i|{
-        if i%3==0 {Q-1} else {(i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)%Q}
-    }).collect::<Vec<_>>());
-    let key=PackingStripes{positions:64,source_words:source.len(),metal:Default::default(),
-        #[cfg(akita_packing_sme)] words:Default::default(),
-        #[cfg(akita_packing_sme)] transposing:Default::default()};
-    let mut output=vec![[u64::MAX;2];cells];
-    for seed in [7u64,0xa195_48b2_d2c3]{
-        let weights=core::array::from_fn::<_,17,_>(|i|[seed.wrapping_mul(i as u64+1)%Q,Q-1-i as u64]);
-        assert!(key.weighted_rows_into(&source,&weights,&mut output).unwrap());
-        for (i,got) in output.iter().enumerate(){
-            let expected=core::array::from_fn(|c|{
-                let q=u128::from(Q);
-                (0..17).fold(0u128,|s,r| (s+(u128::from(source[r*cells+i])*u128::from(weights[r][c])%q))%q) as u64
+fn retained_row_output_replaces_every_previous_challenge() {
+    let cells = 65536;
+    let source = std::sync::Arc::new(
+        (0..17 * cells)
+            .map(|i| {
+                if i % 3 == 0 {
+                    Q - 1
+                } else {
+                    (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) % Q
+                }
+            })
+            .collect::<Vec<_>>(),
+    );
+    let key = PackingStripes {
+        positions: 64,
+        source_words: source.len(),
+        metal: Default::default(),
+        #[cfg(akita_packing_sme)]
+        words: Default::default(),
+        #[cfg(akita_packing_sme)]
+        transposing: Default::default(),
+    };
+    let mut output = vec![[u64::MAX; 2]; cells];
+    for seed in [7u64, 0xa195_48b2_d2c3] {
+        let weights = core::array::from_fn::<_, 17, _>(|i| {
+            [seed.wrapping_mul(i as u64 + 1) % Q, Q - 1 - i as u64]
+        });
+        assert!(key
+            .weighted_rows_into(&source, &weights, &mut output)
+            .unwrap());
+        for (i, got) in output.iter().enumerate() {
+            let expected = core::array::from_fn(|c| {
+                let q = u128::from(Q);
+                (0..17).fold(0u128, |s, r| {
+                    (s + (u128::from(source[r * cells + i]) * u128::from(weights[r][c]) % q)) % q
+                }) as u64
             });
-            assert_eq!(*got,expected,"column {i}");
+            assert_eq!(*got, expected, "column {i}");
         }
     }
-    assert!(!key.weighted_rows_into(&source,&[[0,0];16],&mut output).unwrap());
-    assert!(!key.weighted_rows_into(&source,&[[Q,1];17],&mut output).unwrap());
-    let failed=crate::metal::fault::during("row fold",||{
-        key.weighted_rows_into(&source,&[[1,0];17],&mut output)
+    assert!(!key
+        .weighted_rows_into(&source, &[[0, 0]; 16], &mut output)
+        .unwrap());
+    assert!(!key
+        .weighted_rows_into(&source, &[[Q, 1]; 17], &mut output)
+        .unwrap());
+    let failed = crate::metal::fault::during("row fold", || {
+        key.weighted_rows_into(&source, &[[1, 0]; 17], &mut output)
     });
-    assert!(matches!(failed,Err(AkitaError::Device(_))),"{failed:?}");
+    assert!(matches!(failed, Err(AkitaError::Device(_))), "{failed:?}");
 }

@@ -63,7 +63,7 @@ where
             })?;
             for (row, weights) in row_weights {
                 let contracted = contract(family.ring_slice(*row, column)?)?;
-                let contracted=contracted.as_ref();
+                let contracted = contracted.as_ref();
                 if contracted.len() != value_width {
                     return Err(AkitaError::Internal(
                         "setup column contraction width mismatch".into(),

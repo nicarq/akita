@@ -110,7 +110,9 @@ impl SignedBlockPoly {
     fn visit_values(&self, mut visit: impl FnMut(i64)) {
         match &self.storage {
             SignedBlockStorage::I8(values) => {
-                values[..self.len].iter().for_each(|&value| visit(i64::from(value)));
+                values[..self.len]
+                    .iter()
+                    .for_each(|&value| visit(i64::from(value)));
             }
             SignedBlockStorage::I16(values) => {
                 values.iter().for_each(|&value| visit(i64::from(value)));
@@ -292,7 +294,6 @@ impl<F: Field> SourceCoefficients<F> for SignedBlockPoly {
     }
 }
 
-
 #[cfg(test)]
 mod shared_prefix_tests {
     use super::{SignedBlockPoly, SourceCoefficients};
@@ -308,9 +309,18 @@ mod shared_prefix_tests {
             assert_eq!(shared.blocks().extrema(), owned.blocks().extrema());
             let mut visited = Vec::new();
             shared.visit_values(|value| visited.push(value));
-            assert_eq!(visited, storage[..len].iter().copied().map(i64::from).collect::<Vec<_>>());
-            let actual = <SignedBlockPoly as SourceCoefficients<F>>::source_coefficients(&shared).unwrap();
-            let expected = <SignedBlockPoly as SourceCoefficients<F>>::source_coefficients(&owned).unwrap();
+            assert_eq!(
+                visited,
+                storage[..len]
+                    .iter()
+                    .copied()
+                    .map(i64::from)
+                    .collect::<Vec<_>>()
+            );
+            let actual =
+                <SignedBlockPoly as SourceCoefficients<F>>::source_coefficients(&shared).unwrap();
+            let expected =
+                <SignedBlockPoly as SourceCoefficients<F>>::source_coefficients(&owned).unwrap();
             assert_eq!(actual, expected);
         }
         assert!(SignedBlockPoly::shared_i8_prefix(Arc::clone(&storage), 6, 3).is_err());
