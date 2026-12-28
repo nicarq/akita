@@ -59,7 +59,13 @@ fn parallel_high_half_accumulate_a_rows<F, const D: usize>(
     consistency_rows: Option<&[CyclotomicRing<F, D>]>,
 ) -> Result<Vec<[F; D]>, AkitaError>
 where
-    F: Field + CanonicalEncoding + akita_serialization::AkitaSerialize + Ring + Send + Sync,
+    F: Field
+        + CanonicalEncoding
+        + akita_serialization::AkitaSerialize
+        + Ring
+        + Send
+        + Sync
+        + 'static,
 {
     let challenge_count = challenges.len();
     let expected_relation_rows = challenge_count.checked_mul(row_rank).ok_or_else(|| {
@@ -136,7 +142,7 @@ where
 /// Apply one sparse challenge to several rings while walking its positions and
 /// nonzero coefficients only once.
 #[inline(always)]
-fn add_sparse_ring_products_high_half<F: Field + Ring, const D: usize>(
+fn add_sparse_ring_products_high_half<F: Field + Ring + 'static, const D: usize>(
     outputs: &mut [[F; D]],
     challenge: &SparseChallenge,
     relation_rows: &[CyclotomicRing<F, D>],
@@ -153,6 +159,15 @@ fn add_sparse_ring_products_high_half<F: Field + Ring, const D: usize>(
                 output.get_mut(..position),
                 ring.coefficients().get(D - position..),
             ) {
+                #[cfg(all(
+                    target_arch = "aarch64",
+                    target_endian = "little",
+                    target_feature = "neon"
+                ))]
+                let (destinations, sources) = {
+                    let done = crate::opaque::p64::accumulate(destinations, sources, coefficient);
+                    (&mut destinations[done..], &sources[done..])
+                };
                 for (destination, &value) in destinations.iter_mut().zip(sources) {
                     accumulate_small_signed(destination, value, coefficient);
                 }
@@ -241,7 +256,7 @@ fn compute_group_a_relation_quotients<F, O, const D: usize>(
     group_opening: &RingRelationGroupOpening<F>,
 ) -> Result<(RelationQuotientRow<F>, Vec<RelationQuotientRow<F>>), AkitaError>
 where
-    F: Field + CanonicalEncoding + akita_serialization::AkitaSerialize + Ring,
+    F: Field + CanonicalEncoding + akita_serialization::AkitaSerialize + Ring + 'static,
     O: RingSwitchProveBackend<F, D>
         + crate::opaque::FoldRelationKernel<crate::opaque::CpuAcceptedFold<F>, F, D>,
 {
@@ -396,7 +411,7 @@ pub(crate) fn compute_multi_group_relation_quotient<F, O, B>(
     compression: Option<&CompressionWitnessMaterialization<F>>,
 ) -> Result<RelationQuotientOutput<F>, AkitaError>
 where
-    F: Field + CanonicalEncoding + akita_serialization::AkitaSerialize + Ring,
+    F: Field + CanonicalEncoding + akita_serialization::AkitaSerialize + Ring + 'static,
     O: RuntimeRingSwitchProveBackend<F>
         + crate::opaque::RuntimeFoldRelationBackend<F>
         + crate::opaque::FoldHandleBackend<F, AcceptedFold = crate::opaque::CpuAcceptedFold<F>>,
@@ -732,39 +747,66 @@ where
                             "relation quotient B planes per claim overflow or are zero".into(),
                         )
                     })?;
+                let evaluate = |slice_input: &[[i8; D_B]]| {
+                    let b_rows = RingSwitchRelationKernel::relation_rows(
+                        backend,
+                        prepared,
+                        RingSwitchRelationView {
+                            e_hat: &[],
+                            t_hat: slice_input,
+                        },
+                        RingSwitchRelationPlan {
+                            n_d: 0,
+                            n_b: physical_n_b,
+                            n_a: 0,
+                            log_basis_open,
+                            log_basis_outer,
+                        },
+                    )?;
+                    if b_rows.b_cyclic.len() != physical_n_b
+                        || !b_rows.d_negacyclic.is_empty()
+                        || !b_rows.d_cyclic.is_empty()
+                        || !b_rows.a_quotients.is_empty()
+                    {
+                        return Err(AkitaError::Internal(
+                            "B-relation kernel output shape differs from the slice plan".into(),
+                        ));
+                    }
+                    Ok::<_, AkitaError>(b_rows.b_cyclic)
+                };
                 let mut b_cyclic = Vec::with_capacity(n_b);
-                for_each_outer_slice_input::<D_B>(
-                    t_hat_planes.chunks(planes_per_claim),
-                    &slice_geometry,
-                    |slice_input| {
-                        let b_rows = RingSwitchRelationKernel::relation_rows(
-                            backend,
-                            prepared,
-                            RingSwitchRelationView {
-                                e_hat: &[],
-                                t_hat: slice_input,
-                            },
-                            RingSwitchRelationPlan {
-                                n_d: 0,
-                                n_b: physical_n_b,
-                                n_a: 0,
-                                log_basis_open,
-                                log_basis_outer,
-                            },
-                        )?;
-                        if b_rows.b_cyclic.len() != physical_n_b
-                            || !b_rows.d_negacyclic.is_empty()
-                            || !b_rows.d_cyclic.is_empty()
-                            || !b_rows.a_quotients.is_empty()
-                        {
-                            return Err(AkitaError::Internal(
-                                "B-relation kernel output shape differs from the slice plan".into(),
-                            ));
-                        }
-                        b_cyclic.extend(b_rows.b_cyclic);
-                        Ok(())
-                    },
-                )?;
+                #[cfg(all(target_arch = "aarch64", feature = "parallel"))]
+                let direct = {
+                    use rayon::prelude::*;
+                    let width = slice_geometry.physical_input_width();
+                    let slices = slice_geometry.block_ranges();
+                    let contiguous = slices.len() > 1
+                        && t_hat_planes.len() == planes_per_claim
+                        && width.checked_mul(slices.len()) == Some(planes_per_claim)
+                        && slices
+                            .iter()
+                            .all(|r| r.len() == slice_geometry.max_blocks_per_slice());
+                    if contiguous {
+                        let rows = t_hat_planes
+                            .par_chunks_exact(width)
+                            .map(evaluate)
+                            .collect::<Result<Vec<_>, _>>()?;
+                        b_cyclic.extend(rows.into_iter().flatten());
+                    }
+                    contiguous
+                };
+                #[cfg(not(all(target_arch = "aarch64", feature = "parallel")))]
+                let direct = false;
+                if !direct {
+                    for_each_outer_slice_input::<D_B>(
+                        t_hat_planes.chunks(planes_per_claim),
+                        &slice_geometry,
+                        |slice_input| {
+                            b_cyclic.extend(evaluate(slice_input)?);
+                            Ok(())
+                        },
+                    )?;
+                }
                 if b_cyclic.len() != n_b {
                     return Err(AkitaError::Internal(
                         "B-relation cyclic row count differs from the planned row rank".into(),

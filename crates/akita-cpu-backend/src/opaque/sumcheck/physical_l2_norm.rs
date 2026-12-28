@@ -12,6 +12,9 @@ use jolt_field::solinas::parallel::*;
 use jolt_field::{Field, Ring};
 use jolt_field::{Fold, Unreduced};
 
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+mod p64;
+
 const RANGE_Q_MAX_DEGREE: usize = 4;
 const FUSED_MAX_DEGREE: usize = RANGE_Q_MAX_DEGREE + 1;
 const NORM_MAX_DEGREE: usize = 3;
@@ -34,7 +37,22 @@ impl<E: Field + Fold> PhysicalNormTerm<E> {
         (left, table.value_or_default(2 * pair_index + 1) - left)
     }
 
-    fn round_coefficients(&self) -> [E; NORM_MAX_DEGREE + 1] {
+    fn round_coefficients(&self) -> [E; NORM_MAX_DEGREE + 1]
+    where
+        E: 'static,
+    {
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if let Self::Direct { response } = self {
+            use std::any::Any;
+            type P64 = jolt_field::Ext2<jolt_field::Prime64Offset59>;
+            if let Some(table) = (response as &dyn Any).downcast_ref::<ExactPrefixTable<P64>>() {
+                let coefficients = p64::coefficients(table);
+                return *(&coefficients as &dyn Any)
+                    .downcast_ref::<[E; 4]>()
+                    .expect("direct response field checked above");
+            }
+        }
+
         match self {
             Self::Direct { response } => cfg_fold_reduce!(
                 0..response.explicit_len().div_ceil(2),
@@ -92,16 +110,17 @@ impl<E: Field + Fold> PhysicalNormTerm<E> {
         }
     }
 
-    fn bind(&mut self, challenge: E) -> Result<(), AkitaError> {
-        let context = E::precompute(challenge);
-        let fold = |left, right| E::fold_one(&context, left, right);
+    fn bind(&mut self, challenge: E) -> Result<(), AkitaError>
+    where
+        E: 'static,
+    {
         match self {
-            Self::Direct { response } => response.fold_in_place(fold),
+            Self::Direct { response } => response.bind(challenge),
             Self::LimbGram {
                 limbs, selectors, ..
             } => {
                 for table in limbs.iter_mut().chain(selectors) {
-                    table.fold_in_place(fold)?;
+                    table.bind(challenge)?;
                 }
                 Ok(())
             }

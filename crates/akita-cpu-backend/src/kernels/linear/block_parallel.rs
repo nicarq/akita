@@ -29,68 +29,36 @@ pub(super) fn accumulate_i8_columns<
     scratch: &mut I8ColumnScratch<W, K, D>,
 ) {
     let batch_size = params.pointwise_dot_batch_size();
-    if batch_size == 1 {
-        for (offset, digit) in digits.iter().enumerate() {
-            if CHECK_ZERO && is_zero_plane(digit) {
-                continue;
-            }
-            CyclotomicCrtNtt::add_assign_col_pointwise_mul_i8_multi_with_lut_scratch(
-                accs,
-                ntt_mat,
-                column_start + offset,
-                digit,
-                params,
-                lut,
-                &mut scratch.rhs,
-            );
-        }
-        return;
-    }
-
-    for batch_start in (0..digits.len()).step_by(batch_size) {
-        let batch_end = (batch_start + batch_size).min(digits.len());
-        let batch = &digits[batch_start..batch_end];
-        if CHECK_ZERO && batch.iter().any(is_zero_plane) {
-            for (offset, digit) in batch.iter().enumerate() {
-                if is_zero_plane(digit) {
-                    continue;
-                }
+    for_each_nonzero_column_run(
+        0..digits.len(),
+        batch_size,
+        |index| CHECK_ZERO && is_zero_plane(&digits[index]),
+        |run| {
+            let column = column_start + run.start;
+            let batch = &digits[run];
+            if let [digit] = batch {
                 CyclotomicCrtNtt::add_assign_col_pointwise_mul_i8_multi_with_lut_scratch(
                     accs,
                     ntt_mat,
-                    column_start + batch_start + offset,
+                    column,
                     digit,
                     params,
                     lut,
                     &mut scratch.rhs,
                 );
+            } else {
+                CyclotomicCrtNtt::add_assign_col_pointwise_dot_i8_multi_with_lut_scratch(
+                    accs,
+                    ntt_mat,
+                    column,
+                    batch,
+                    params,
+                    lut,
+                    &mut scratch.lazy_dot,
+                );
             }
-            continue;
-        }
-
-        if batch.len() == 1 {
-            CyclotomicCrtNtt::add_assign_col_pointwise_mul_i8_multi_with_lut_scratch(
-                accs,
-                ntt_mat,
-                column_start + batch_start,
-                &batch[0],
-                params,
-                lut,
-                &mut scratch.rhs,
-            );
-            continue;
-        }
-
-        CyclotomicCrtNtt::add_assign_col_pointwise_dot_i8_multi_with_lut_scratch(
-            accs,
-            ntt_mat,
-            column_start + batch_start,
-            batch,
-            params,
-            lut,
-            &mut scratch.lazy_dot,
-        );
-    }
+        },
+    );
 }
 
 /// Block-parallel fast path for small `n_a` and many blocks.
@@ -368,4 +336,56 @@ pub(super) fn i8_block_abs_bound<S: I8Rows<D>, const D: usize>(
         }
     }
     Ok(bound)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use akita_algebra::ntt::tables::Q64_PRIMES;
+
+    #[test]
+    fn skipped_planes_keep_matrix_column_offsets_across_batches() {
+        const D: usize = 1024;
+        let params = CrtNttParamSet::<i32, 3, D>::new(Q64_PRIMES);
+        let lut = DigitMontLut::new_with_digit_bound(&params, 128);
+        let matrix: Vec<_> = (0..25)
+            .map(|i| {
+                CyclotomicCrtNtt::from_i8_with_params(
+                    &std::array::from_fn(|j| (37 * i + 13 * j) as i8),
+                    &params,
+                )
+            })
+            .collect();
+        let mut scratch = I8ColumnScratch::new();
+        for mask in [0usize, 0x1fffff, 0x105f7f, 0x100001, 0x155555, 0x10007e] {
+            let digits: Vec<[i8; D]> = (0..21)
+                .map(|i| {
+                    if (mask >> i) & 1 == 0 {
+                        [0; D]
+                    } else {
+                        std::array::from_fn(|j| (i * 31 + j * 7) as i8)
+                    }
+                })
+                .collect();
+            let mut actual = [matrix[0].clone()];
+            let mut expected = actual.clone();
+            for (entry, plane) in matrix[3..].iter().zip(&digits) {
+                expected[0].add_assign_pointwise_mul(
+                    entry,
+                    &CyclotomicCrtNtt::from_i8_with_params(plane, &params),
+                    &params,
+                );
+            }
+            accumulate_i8_columns::<_, 3, D, true>(
+                &mut actual,
+                &[&matrix],
+                3,
+                &digits,
+                &params,
+                &lut,
+                &mut scratch,
+            );
+            assert_eq!(actual, expected);
+        }
+    }
 }

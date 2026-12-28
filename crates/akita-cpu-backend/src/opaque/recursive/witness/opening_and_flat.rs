@@ -48,10 +48,29 @@ where
             plan.ring_dimension(),
             |D| {
                 let view = witness_handle.logical.view::<F, D>()?;
-                Ok::<_, AkitaError>((
-                    view.tensor_extension_column_partials::<E>(plan.point())?,
-                    view.tensor_packed_extension_evals::<E>()?,
-                ))
+                #[cfg(all(
+                    target_arch = "aarch64",
+                    target_endian = "little",
+                    target_feature = "neon"
+                ))]
+                let fast = crate::opaque::p64::tensor::opening::<F, E>(
+                    view.digits,
+                    plan.point(),
+                    view.num_vars(),
+                )?;
+                #[cfg(not(all(
+                    target_arch = "aarch64",
+                    target_endian = "little",
+                    target_feature = "neon"
+                )))]
+                let fast = None;
+                Ok::<_, AkitaError>(match fast {
+                    Some(opening) => opening,
+                    None => (
+                        view.tensor_extension_column_partials::<E>(plan.point())?,
+                        view.tensor_packed_extension_evals::<E>()?,
+                    ),
+                })
             }
         )?;
         let opening = akita_types::derive_tensor_extension_opening_claim_from_partials::<F, E>(

@@ -24,7 +24,10 @@ impl<E: Field + Ring + Unreduced> LowBasisRangeCheckProver<E> {
         live_x_cols: usize,
         col_bits: usize,
         ring_bits: usize,
-    ) -> Result<Self, AkitaError> {
+    ) -> Result<Self, AkitaError>
+    where
+        E: 'static,
+    {
         let basis = plan.basis();
         let range_poly = RangePoly::new(basis)?;
         let num_vars = col_bits.checked_add(ring_bits).ok_or_else(|| {
@@ -93,6 +96,7 @@ impl<E: Field + Ring + Unreduced> LowBasisRangeCheckProver<E> {
             zero_pages: Vec::new(),
             split_eq,
             range_poly,
+            live_kernels: live_prefix::LiveKernels::new(range_poly),
             live_x_cols,
             col_bits,
             num_vars,

@@ -48,7 +48,7 @@ const MIN_SCAN_TASK_LANES: usize = 256;
 
 /// Lanes the scan decodes and adds to the relation masses together.
 const SCAN_CHUNK_LANES: usize = 256;
-const HISTOGRAM_LOG_TILE: usize = 4;
+const HISTOGRAM_LOG_TILE: usize = 3;
 const HISTOGRAM_TILE: usize = 1 << HISTOGRAM_LOG_TILE;
 
 /// Minimum folded-witness pairs per parallel lookup-round task.
@@ -76,7 +76,6 @@ pub(super) struct CompactQuotientPrefix<E: Field> {
     /// Round-2 equality weight of each quad class, for even and odd quads.
     even_histogram: Vec<E>,
     odd_histogram: Vec<E>,
-    /// Round-2 equality weight of each odd-minus-even quad digit difference.
     delta_histogram: Vec<E>,
     relation_moments: CoefficientRelationMoments<E>,
     /// Folded value of every quad class after the first two challenges.
@@ -131,13 +130,29 @@ struct ScanTotals<E: Field> {
     delta_histogram: Vec<E>,
 }
 
-impl<E: Field> ScanTotals<E> {
+impl<E: Field + 'static> ScanTotals<E> {
     fn merge(mut self, other: Self) -> Self {
-        add_assign_all(&mut self.alpha_mass, &other.alpha_mass);
-        add_assign_all(&mut self.source_mass, &other.source_mass);
-        add_assign_all(&mut self.even_histogram, &other.even_histogram);
-        add_assign_all(&mut self.odd_histogram, &other.odd_histogram);
-        add_assign_all(&mut self.delta_histogram, &other.delta_histogram);
+        for (dst, src) in [
+            (&mut self.alpha_mass, &other.alpha_mass),
+            (&mut self.source_mass, &other.source_mass),
+            (&mut self.even_histogram, &other.even_histogram),
+            (&mut self.odd_histogram, &other.odd_histogram),
+            (&mut self.delta_histogram, &other.delta_histogram),
+        ] {
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_endian = "little",
+                target_feature = "neon"
+            ))]
+            let done = crate::opaque::p64::accumulate(dst, src, 1);
+            #[cfg(not(all(
+                target_arch = "aarch64",
+                target_endian = "little",
+                target_feature = "neon"
+            )))]
+            let done = 0;
+            add_assign_all(&mut dst[done..], &src[done..]);
+        }
         self
     }
 }
@@ -404,8 +419,8 @@ fn add_paired_class<E: Field>(
     histograms[0][even] += weight;
     histograms[1][odd] += weight;
     if !histograms[2].is_empty() {
-        let delta = delta_code[odd] - delta_code[even] + delta_offset;
-        histograms[2][delta as usize] += weight;
+        let squared_slope_bin = delta_offset - (delta_code[odd] - delta_code[even]).abs();
+        histograms[2][squared_slope_bin as usize] += weight;
     }
 }
 
@@ -465,11 +480,11 @@ fn zero_chunk_weight<E: Field>(
     weight
 }
 
-fn active_packed_lanes(bytes: &[[u8; 48]]) -> [u64; SCAN_CHUNK_LANES / 64] {
+fn active_packed_lanes<const N: usize>(bytes: &[[u8; N]]) -> [u64; SCAN_CHUNK_LANES / 64] {
     let mut active = [0; SCAN_CHUNK_LANES / 64];
     for (bits, lanes) in active.iter_mut().zip(bytes.chunks(64)) {
         *bits = lanes.iter().enumerate().fold(0, |mask, (lane, bytes)| {
-            mask | (u64::from(*bytes != [0; 48]) << lane)
+            mask | (u64::from(*bytes != [0; N]) << lane)
         });
     }
     active
@@ -534,7 +549,11 @@ fn scan_lanes<E: Field + Unreduced + 'static, const DIGIT_BITS: usize>(
             .packed_lanes
             .then(|| layout.witness.aligned_bytes(range.clone()))
             .flatten();
-        let active = packed.map(|encoded| active_packed_lanes(encoded.as_chunks::<48>().0));
+        let active = packed.map(|encoded| match coeff_count {
+            64 => active_packed_lanes(encoded.as_chunks::<24>().0),
+            128 => active_packed_lanes(encoded.as_chunks::<48>().0),
+            _ => unreachable!(),
+        });
         let is_active =
             |row: usize| active.is_none_or(|bits| bits[row / 64] & (1 << (row % 64)) != 0);
         if active.is_some_and(|bits| bits == [0; SCAN_CHUNK_LANES / 64]) {
@@ -562,10 +581,27 @@ fn scan_lanes<E: Field + Unreduced + 'static, const DIGIT_BITS: usize>(
             );
             continue;
         }
-        layout
-            .witness
-            .decode_range(range.start, digits)
-            .expect("compact prefix lanes are in bounds");
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon"
+        ))]
+        let unpacked = packed.is_some_and(|bytes| {
+            crate::opaque::p64::lookup::unpack_quads(bytes, digits, chunk_classes);
+            true
+        });
+        #[cfg(not(all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon"
+        )))]
+        let unpacked = false;
+        if !unpacked {
+            layout
+                .witness
+                .decode_range(range.start, digits)
+                .expect("compact prefix lanes are in bounds");
+        }
         alpha_rows.clear();
         for (row, &weight) in layout.lane_weights[chunk_first..chunk_first + lanes]
             .iter()
@@ -596,12 +632,16 @@ fn scan_lanes<E: Field + Unreduced + 'static, const DIGIT_BITS: usize>(
             .zip(digits.chunks_exact(coeff_count))
         {
             let lane = chunk_first + local_lane;
-            if is_active(local_lane) {
-                for (class, &quad) in lane_classes.iter_mut().zip(lane_digits.as_chunks::<4>().0) {
-                    *class = quad_class::<DIGIT_BITS>(quad);
+            if !unpacked {
+                if is_active(local_lane) {
+                    for (class, &quad) in
+                        lane_classes.iter_mut().zip(lane_digits.as_chunks::<4>().0)
+                    {
+                        *class = quad_class::<DIGIT_BITS>(quad);
+                    }
+                } else {
+                    lane_classes.fill(zero_class);
                 }
-            } else {
-                lane_classes.fill(zero_class);
             }
 
             if split_pairs {
@@ -698,7 +738,7 @@ fn append_basis16_table<E: Field>(table: &mut Vec<E>, weights: [E; 4]) {
 /// `lookups[i]` is the two-round quad fold scaled by the equality weight of
 /// `i` over the challenges after the first two.
 #[allow(clippy::too_many_arguments)]
-fn lookup_pairs<E: Field + Unreduced, const G: usize, const SKIP_LINEAR: bool>(
+fn lookup_pairs<E: Field + Unreduced + 'static, const G: usize, const SKIP_LINEAR: bool>(
     lookups: &[E],
     class_count: usize,
     classes: &[u16],
@@ -736,6 +776,7 @@ fn lookup_pairs<E: Field + Unreduced, const G: usize, const SKIP_LINEAR: bool>(
         let high = block_start >> low_bits;
         let block_end = ((high + 1) << low_bits).min(pairs.end);
         let mut inner = ProductNorm::<E, SKIP_LINEAR>::zero();
+        let mut blocks = [E::zero(); 3];
         if G == 1 {
             for pair in block_start..block_end {
                 let w0 = fold_entry(2 * pair);
@@ -772,9 +813,34 @@ fn lookup_pairs<E: Field + Unreduced, const G: usize, const SKIP_LINEAR: bool>(
                     }
                     continue;
                 }
-                for (pair, [left, right]) in (start..end).zip(folded.iter_mut()) {
-                    *left = fold_entry(2 * pair);
-                    *right = fold_entry(2 * pair + 1);
+                #[cfg(all(
+                    target_arch = "aarch64",
+                    target_endian = "little",
+                    target_feature = "neon"
+                ))]
+                let gathered = G >= 4
+                    && class_count == 4096
+                    && crate::opaque::p64::lookup::gather::<E, G>(
+                        lookups,
+                        &classes[start * 2 * G..end * 2 * G],
+                        folded.as_flattened_mut(),
+                    );
+                #[cfg(not(all(
+                    target_arch = "aarch64",
+                    target_endian = "little",
+                    target_feature = "neon"
+                )))]
+                let gathered = false;
+                if !gathered {
+                    for (pair, [left, right]) in (start..end).zip(folded.iter_mut()) {
+                        *left = fold_entry(2 * pair);
+                        *right = fold_entry(2 * pair + 1);
+                    }
+                }
+                if let Some(terms) = ProductNorm::<E, SKIP_LINEAR>::block(folded, weights) {
+                    blocks[0] += terms[0];
+                    blocks[2] += terms[2];
+                    continue;
                 }
                 for (&[left, right], &weight) in folded.iter().zip(weights) {
                     inner.add(left, right - left, weight);
@@ -782,8 +848,8 @@ fn lookup_pairs<E: Field + Unreduced, const G: usize, const SKIP_LINEAR: bool>(
             }
         }
         let e_out = eq_high[high];
-        for (total, inner) in totals.iter_mut().zip(inner.reduce()) {
-            *total += e_out * inner;
+        for ((total, term), bulk) in totals.iter_mut().zip(inner.reduce()).zip(blocks) {
+            *total += e_out * (term + bulk);
         }
         block_start = block_end;
     }
@@ -877,7 +943,10 @@ impl<E: Field + Ring + Unreduced> CompactQuotientPrefix<E> {
         };
         let layout = ScanLayout {
             witness: witness.view(),
-            packed_lanes: witness.bit_width() == 3 && coeff_count == 128 && eq_tile.is_some(),
+            packed_lanes: digit_bits == 3
+                && witness.bit_width() == 3
+                && matches!(coeff_count, 64 | 128)
+                && eq_tile.is_some(),
             lane_weights,
             linear_terms,
             source_blocks: &source_blocks,
@@ -891,11 +960,20 @@ impl<E: Field + Ring + Unreduced> CompactQuotientPrefix<E> {
             class_count,
             delta_code: &delta_code,
             delta_offset,
-            delta_count: if serves_round2 { radix.pow(4) } else { 0 },
+            delta_count: if serves_round2 {
+                delta_offset as usize + 1
+            } else {
+                0
+            },
         };
 
+        let scan_tasks = if layout.packed_lanes {
+            2
+        } else {
+            TASKS_PER_THREAD
+        };
         let task_lanes = live_lane_count
-            .div_ceil(parallel_tasks(TASKS_PER_THREAD))
+            .div_ceil(parallel_tasks(scan_tasks))
             .max(MIN_SCAN_TASK_LANES);
         let count = live_lane_count * quads_per_lane;
         let mut classes = QuadClasses::new::<E>(
@@ -1011,6 +1089,13 @@ impl<E: Field + Ring + Unreduced> CompactQuotientPrefix<E> {
         self.last_round
     }
 
+    pub(super) fn take_relation_moments(&mut self) -> CoefficientRelationMoments<E> {
+        std::mem::replace(
+            &mut self.relation_moments,
+            CoefficientRelationMoments::new(Vec::new(), Vec::new()),
+        )
+    }
+
     /// Relation and structured-linear message of the current round.
     pub(super) fn relation_message(
         &self,
@@ -1025,7 +1110,10 @@ impl<E: Field + Ring + Unreduced> CompactQuotientPrefix<E> {
         &self,
         split_eq: &GruenSplitEq<E>,
         recovery: Option<PreparedLinearQRecovery<'a, E>>,
-    ) -> Result<PrefixNormRound<'a, E>, AkitaError> {
+    ) -> Result<PrefixNormRound<'a, E>, AkitaError>
+    where
+        E: 'static,
+    {
         Ok(match self.challenges.len() {
             0 => PrefixNormRound::Polynomial(self.norm_cache.round0_norm_poly()),
             1 => PrefixNormRound::Polynomial(self.norm_cache.round1_norm_poly(self.challenges[0])),
@@ -1043,7 +1131,10 @@ impl<E: Field + Ring + Unreduced> CompactQuotientPrefix<E> {
         witness: PackedSignedDigitView<'_>,
         split_eq: &GruenSplitEq<E>,
         recovery: Option<PreparedLinearQRecovery<'a, E>>,
-    ) -> Result<(Vec<E>, PrefixNormRound<'a, E>), AkitaError> {
+    ) -> Result<(Vec<E>, PrefixNormRound<'a, E>), AkitaError>
+    where
+        E: 'static,
+    {
         debug_assert_eq!(self.challenges.len(), self.last_round);
         Ok(match (self.last_round, &self.classes) {
             (1, _) => {
@@ -1051,7 +1142,7 @@ impl<E: Field + Ring + Unreduced> CompactQuotientPrefix<E> {
                 let half = (self.b / 2) as i16;
                 let lut = CompactPairFoldLut::from_contiguous_range(-half, half - 1, r0);
                 (
-                    RelationRoundState::<E>::materialize_compact_witness(witness, &lut),
+                    RelationRoundState::<E>::fold_with_lut(witness, &lut),
                     PrefixNormRound::Polynomial(self.norm_cache.round1_norm_poly(r0)),
                 )
             }
@@ -1097,19 +1188,14 @@ impl<E: Field + Ring + Unreduced> CompactQuotientPrefix<E> {
                 .collect()
         });
         let mut at_infinity = E::zero();
-        // The scan allocates radix^4 entries and never resizes this histogram.
-        // Nested chunks expose each complete row directly, without a fallible next().
-        debug_assert_eq!(self.delta_histogram.len(), radix.pow(4));
+        debug_assert_eq!(self.delta_histogram.len(), radix.pow(4).div_ceil(2));
         let delta_plane_len = radix * radix;
         let delta_cube_len = delta_plane_len * radix;
-        let cubes = self.delta_histogram.chunks_exact(delta_cube_len);
+        let cubes = self.delta_histogram.chunks(delta_cube_len);
         for (d3, cube) in digit_terms[3].iter().zip(cubes) {
-            for (d2, plane) in digit_terms[2]
-                .iter()
-                .zip(cube.chunks_exact(delta_plane_len))
-            {
+            for (d2, plane) in digit_terms[2].iter().zip(cube.chunks(delta_plane_len)) {
                 let high = *d3 + *d2;
-                for (d1, row) in digit_terms[1].iter().zip(plane.chunks_exact(radix)) {
+                for (d1, row) in digit_terms[1].iter().zip(plane.chunks(radix)) {
                     let upper = high + *d1;
                     for (&weight, d0) in row.iter().zip(&digit_terms[0]) {
                         if !weight.is_zero() {
@@ -1136,7 +1222,10 @@ impl<E: Field + Ring + Unreduced> CompactQuotientPrefix<E> {
         split_eq: &GruenSplitEq<E>,
         recovery: Option<PreparedLinearQRecovery<'a, E>>,
         out: Option<&mut [E]>,
-    ) -> Result<NormRoundTerms<'a, E>, AkitaError> {
+    ) -> Result<NormRoundTerms<'a, E>, AkitaError>
+    where
+        E: 'static,
+    {
         let totals = match (round, recovery.is_some()) {
             (2, false) => self.lookup_round::<1, false>(split_eq, out),
             (2, true) => self.lookup_round::<1, true>(split_eq, out),
@@ -1157,7 +1246,10 @@ impl<E: Field + Ring + Unreduced> CompactQuotientPrefix<E> {
         &self,
         split_eq: &GruenSplitEq<E>,
         out: Option<&mut [E]>,
-    ) -> Result<[E; 3], AkitaError> {
+    ) -> Result<[E; 3], AkitaError>
+    where
+        E: 'static,
+    {
         let class_count = 1 << (4 * self.digit_bits);
         let group_weights = EqPolynomial::evals(&self.challenges[2..])
             .expect("compact prefix challenge count is bounded");
@@ -1173,10 +1265,28 @@ impl<E: Field + Ring + Unreduced> CompactQuotientPrefix<E> {
         } else if G == 1 {
             &self.quad_fold
         } else {
-            scaled = group_weights
-                .iter()
-                .flat_map(|&weight| self.quad_fold.iter().map(move |&fold| weight * fold))
-                .collect();
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_endian = "little",
+                target_feature = "neon"
+            ))]
+            let table = (self.b == 8)
+                .then(|| {
+                    crate::opaque::p64::lookup::scaled_quads(self.quad_weights(), &group_weights)
+                })
+                .flatten();
+            #[cfg(not(all(
+                target_arch = "aarch64",
+                target_endian = "little",
+                target_feature = "neon"
+            )))]
+            let table = None;
+            scaled = table.unwrap_or_else(|| {
+                group_weights
+                    .iter()
+                    .flat_map(|&weight| self.quad_fold.iter().map(move |&fold| weight * fold))
+                    .collect()
+            });
             &scaled
         };
         let (eq_low, eq_high) = split_eq.remaining_eq_tables();
@@ -1284,7 +1394,10 @@ impl<E: Field + Ring + Unreduced> RelationRoundState<E> {
         &self,
         prefix: &CompactQuotientPrefix<E>,
         weights: &RelationWeightFactorization<E>,
-    ) -> Result<(RoundMessage<E>, UnivariatePoly<E>), AkitaError> {
+    ) -> Result<(RoundMessage<E>, UnivariatePoly<E>), AkitaError>
+    where
+        E: 'static,
+    {
         let norm = prefix.norm_round(&self.split_eq, self.split_eq.prepare_linear_q_recovery())?;
         let norm_poly = self.norm_poly_from_prefix(norm);
         let mut message =

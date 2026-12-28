@@ -492,7 +492,7 @@ fn centered_writer_matches_staged_digits_bounds_and_gaps() {
         -0x1000_0000,
         0x1000_0000,
     ];
-    for width in [3, 4] {
+    for width in 3..=6 {
         for (count, levels) in [(1, 1), (17, 7), (129, 10)] {
             let rows: Vec<[i32; 64]> = (0..count)
                 .map(|row| std::array::from_fn(|lane| residues[(row + lane) % residues.len()]))

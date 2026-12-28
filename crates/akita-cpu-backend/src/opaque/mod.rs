@@ -16,6 +16,12 @@ pub(crate) mod operation_plans;
 mod owned;
 mod owned_commit;
 mod owned_prefix;
+#[cfg(all(
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_feature = "neon"
+))]
+pub(crate) mod p64;
 pub(crate) mod plans;
 mod prepared_opening;
 pub(crate) mod recursive;

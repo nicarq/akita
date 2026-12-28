@@ -49,10 +49,14 @@ pub(super) fn two_source_linear_terms(
 
 #[test]
 fn stage2_two_shared_sources_match_direct_path_through_all_transitions() {
-    let coefficient_bits = 4usize;
-    let coeff_count = 1usize << coefficient_bits;
-    // The larger case crosses both scan-chunk and parallel task boundaries.
-    for (b, lane_bits, live_lane_count) in [(8usize, 5usize, 19usize), (32, 5, 19), (32, 10, 641)] {
+    for (b, lane_bits, live_lane_count, coefficient_bits) in [
+        (8usize, 5usize, 19usize, 4usize),
+        (32, 5, 19, 4),
+        (32, 10, 641, 4),
+        (8, 9, 301, 7),
+        (8, 6, 49, 8),
+    ] {
+        let coeff_count = 1usize << coefficient_bits;
         let half = (b / 2) as i8;
         let compact_witness = (0..live_lane_count * coeff_count)
             .map(|index| ((13 * index + 3) % b) as i8 - half)
@@ -113,6 +117,9 @@ fn stage2_two_shared_sources_match_direct_path_through_all_transitions() {
             optimized_claim = optimized_poly.evaluate(challenge);
             direct_claim = direct_poly.evaluate(challenge);
             optimized.ingest_challenge(round, challenge);
+            if b == 8 && coefficient_bits >= 7 && round == 4 {
+                assert!(optimized.has_factored_relation_moments());
+            }
             direct.ingest_challenge(round, challenge);
         }
         assert_eq!(optimized_claim, direct_claim);

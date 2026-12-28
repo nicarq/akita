@@ -173,6 +173,7 @@ pub struct LowBasisRangeCheckProver<E: Field> {
     pub(super) metal_kernels: bool,
     split_eq: GruenSplitEq<E>,
     range_poly: RangePoly,
+    live_kernels: Option<live_prefix::LiveKernels<E>>,
     live_x_cols: usize,
     col_bits: usize,
     num_vars: usize,

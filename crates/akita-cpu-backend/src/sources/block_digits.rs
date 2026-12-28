@@ -15,6 +15,33 @@ use std::ops::Range;
 
 pub(crate) mod evaluate;
 
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_endian = "little"
+))]
+mod planes;
+
+pub(crate) fn write_balanced_planes<F: Field + CanonicalEncoding, const D: usize>(
+    source: &[F; D],
+    dst: &mut [[i8; D]],
+    params: &BalancedDecomposePow2Params<F>,
+) {
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    if planes::decompose(source, dst, params) {
+        return;
+    }
+    akita_algebra::balanced_decompose_coefficients_pow2_i8_into(
+        source,
+        dst.as_flattened_mut(),
+        params,
+    );
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct DigitShape {
     pub num_digits: usize,
@@ -270,7 +297,7 @@ impl<F: Field + CanonicalEncoding, const D: usize> BlockDigits<D> for LiveRings<
         match s {
             LiveDigitScratch::I8(buffer) => {
                 let planes = &mut buffer[..shape.num_digits];
-                self.coeffs[ring].balanced_decompose_pow2_i8_into_with_params(planes, self.params);
+                write_balanced_planes(self.coeffs[ring].coefficients(), planes, self.params);
                 Ok(DigitPlanes::I8(planes))
             }
             LiveDigitScratch::I16(buffer) => {
@@ -303,7 +330,7 @@ impl<F: Field + CanonicalEncoding, const D: usize> I8Rows<D> for LiveRings<'_, F
             .iter()
             .zip(s[..width].chunks_mut(shape.num_digits))
         {
-            ring.balanced_decompose_pow2_i8_into_with_params(dst, self.params);
+            write_balanced_planes(ring.coefficients(), dst, self.params);
         }
         Ok(&s[..width])
     }

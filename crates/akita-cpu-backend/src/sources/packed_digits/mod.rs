@@ -6,6 +6,12 @@ mod scalar;
 mod aarch64;
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 mod centered_aarch64;
+#[cfg(all(
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_feature = "neon"
+))]
+mod encode_aarch64;
 #[cfg(target_arch = "x86_64")]
 mod x86_64;
 
@@ -365,7 +371,7 @@ impl PackedSignedDigitWriter {
         levels: usize,
         basis: u32,
     ) -> Result<bool, AkitaError> {
-        if !matches!(self.bit_width, 3 | 4)
+        if !matches!(self.bit_width, 3..=6)
             || basis != u32::from(self.bit_width)
             || D == 0
             || !D.is_multiple_of(DIGITS_PER_BLOCK)
@@ -960,9 +966,21 @@ fn encode_digits(digits: &[i8], bit_width: u8, output: &mut [u8]) -> SignedDigit
     debug_assert_eq!(output.len(), encoded_byte_len(digits.len(), bit_width));
     let block_bytes = usize::from(bit_width) * 8;
     let encode = |output: &mut [u8], digits: &[i8]| {
-        output
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon"
+        ))]
+        let full = encode_aarch64::blocks(digits, bit_width, output);
+        #[cfg(not(all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon"
+        )))]
+        let full = 0;
+        output[full * block_bytes..]
             .chunks_mut(block_bytes)
-            .zip(digits.chunks(DIGITS_PER_BLOCK))
+            .zip(digits[full * DIGITS_PER_BLOCK..].chunks(DIGITS_PER_BLOCK))
             .for_each(|(encoded, source)| scalar::encode_block(source, bit_width, encoded));
         signed_digit_bounds(digits.iter().copied())
     };

@@ -511,6 +511,19 @@ impl<F: Field + CanonicalEncoding> DensePoly<F> {
             .checked_mul(num_digits)?
             .checked_mul(size_of::<[i8; D]>())?;
 
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        ))]
+        if D == 1024
+            && log_basis == 8
+            && cache_bytes >= 8 * 1024 * 1024
+            && std::any::TypeId::of::<F>() == std::any::TypeId::of::<jolt_field::Prime64Offset59>()
+        {
+            return None;
+        }
+
         let _span = tracing::info_span!(
             "dense_digit_cache_build",
             cache_bytes,

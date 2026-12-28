@@ -20,6 +20,12 @@ use akita_challenges::SparseChallenge;
 
 #[cfg(target_arch = "aarch64")]
 mod shifted;
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_endian = "little"
+))]
+mod weighted;
 
 /// Coefficients per gathered window: one 128-bit vector of `i8` digits.
 pub(super) const WINDOW: usize = 16;
@@ -86,6 +92,12 @@ pub(crate) struct WindowedChallenge(Windows);
 
 enum Windows {
     Aligned(AlignedWindows),
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    Weighted(weighted::WeightedWindows),
     #[cfg(target_arch = "aarch64")]
     Shifted(shifted::ShiftedWindows),
 }
@@ -96,6 +108,14 @@ impl WindowedChallenge {
         span: I8DigitSpan,
         digit_abs_bound: u64,
     ) -> Option<Self> {
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        ))]
+        if let Some(weighted) = weighted::WeightedWindows::new::<D>(challenge, digit_abs_bound) {
+            return Some(Self(Windows::Weighted(weighted)));
+        }
         if let Some(aligned) = AlignedWindows::new::<D>(challenge, span) {
             return Some(Self(Windows::Aligned(aligned)));
         }
@@ -238,6 +258,12 @@ pub(super) fn windowed_mul_acc<const D: usize>(
 ) {
     let challenge = match &challenge.0 {
         Windows::Aligned(aligned) => aligned,
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        ))]
+        Windows::Weighted(weighted) => return weighted.add(digit_plane, acc),
         #[cfg(target_arch = "aarch64")]
         Windows::Shifted(shifted) => {
             shifted.add(digit_plane, acc);

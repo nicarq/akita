@@ -477,7 +477,7 @@ fn accumulate_small_signed_product<F: Field + Ring>(
 /// Returns an error when a challenge is malformed at dimension `s`, the
 /// partial length disagrees with the challenge count and geometry, or a
 /// bounded reference allocation fails.
-pub(crate) fn fold_coefficient_packing_partials<F: Field + Ring>(
+pub(crate) fn fold_coefficient_packing_partials<F: Field + Ring + 'static>(
     geometry: SubringCoefficientPackingGeometry,
     challenges: &[SparseChallenge],
     partial_coordinates: &[F],
@@ -501,6 +501,24 @@ pub(crate) fn fold_coefficient_packing_partials<F: Field + Ring>(
     )?;
     let mut quotient = zero_vec::<F>("packing quotient", geometry.partial_base_field_width())?;
     let s = geometry.challenge_subring_dimension();
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ))]
+    if crate::opaque::p64::packing::fold(
+        s,
+        challenges,
+        partial_coordinates,
+        &mut reduced,
+        &mut quotient,
+    ) {
+        return Ok(CoefficientPackingFoldProduct {
+            geometry,
+            reduced_base_field_coordinates: reduced,
+            quotient_high_half_base_field_coordinates: quotient,
+        });
+    }
     for (term_index, challenge) in challenges.iter().enumerate() {
         let partial_offset = term_index
             .checked_mul(geometry.partial_base_field_width())

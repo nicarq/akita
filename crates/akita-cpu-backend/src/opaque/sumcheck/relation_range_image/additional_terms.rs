@@ -13,8 +13,8 @@ use std::ops::Range;
 use crate::opaque::sumcheck::sum_partials;
 use crate::sources::packed_digits::{PackedSignedDigitView, PackedSignedDigits};
 
-/// Weights per parallel task; a smaller support stays on one thread.
-const TASK_WEIGHTS: usize = 1 << 12;
+const ROUND_TASK_WEIGHTS: usize = 1 << 10;
+const BIND_TASK_WEIGHTS: usize = 1 << 13;
 
 #[derive(Clone, Copy)]
 struct SparseWeight<E: Field> {
@@ -23,13 +23,11 @@ struct SparseWeight<E: Field> {
     binary: E,
 }
 
-/// Consecutive ranges of about [`TASK_WEIGHTS`] sorted, distinct `weights`
-/// that keep both children of every parent together.
-fn parent_ranges<E: Field>(weights: &[SparseWeight<E>]) -> Vec<Range<usize>> {
-    let mut ranges = Vec::with_capacity(weights.len().div_ceil(TASK_WEIGHTS));
+fn parent_ranges<E: Field>(weights: &[SparseWeight<E>], task_weights: usize) -> Vec<Range<usize>> {
+    let mut ranges = Vec::with_capacity(weights.len().div_ceil(task_weights));
     let mut start = 0;
     while start < weights.len() {
-        let mut end = (start + TASK_WEIGHTS).min(weights.len());
+        let mut end = (start + task_weights).min(weights.len());
         // Distinct sorted indices give a parent at most two entries.
         if end < weights.len() && weights[end].index >> 1 == weights[end - 1].index >> 1 {
             end += 1;
@@ -146,7 +144,10 @@ impl<E: Field + Ring> AdditionalRelationTerms<E> {
             .iter()
             .flat_map(|interval| interval.clone())
             .collect::<Vec<_>>();
-        let binary_values = cfg_iter!(binary_indices)
+        let indices = cfg_iter!(binary_indices);
+        #[cfg(feature = "parallel")]
+        let indices = indices.with_min_len(ROUND_TASK_WEIGHTS);
+        let binary_values = indices
             .map(|&index| binary_equality.eval(index))
             .collect::<Vec<_>>();
         let mut weights = Vec::with_capacity(capacity);
@@ -261,12 +262,9 @@ impl<E: Field + Ring> AdditionalRelationTerms<E> {
     where
         E: Unreduced,
     {
-        let ranges = parent_ranges(&self.weights);
+        let ranges = parent_ranges(&self.weights, ROUND_TASK_WEIGHTS);
         let task = |range: Range<usize>| {
-            // A task contains at most TASK_WEIGHTS + 1 entries. Even the
-            // cubic still contributes only four products per pair, well
-            // within ProductSum's accumulation bound.
-            let mut coefficients = [super::ProductSum::<E>::zero(); 3];
+            let mut coefficients = [super::ProductSum::<E>::zero(); 5];
             for (parent, linear, binary) in parent_pairs(&self.weights[range]) {
                 let witness = [witness_at(2 * parent), witness_at(2 * parent + 1)];
                 let dw = witness[1] - witness[0];
@@ -281,27 +279,34 @@ impl<E: Field + Ring> AdditionalRelationTerms<E> {
                     let witness_square_at_one = witness[1].square() + witness[1];
                     let witness_square_linear = dw * (witness[0] + witness[0] + E::one());
                     let witness_square_quadratic = dw.square();
-                    let batched_binary = self.binary_batching * binary[0];
-                    let batched_binary_at_one = self.binary_batching * binary[1];
-                    let batched_binary_delta = self.binary_batching * (binary[1] - binary[0]);
-                    coefficients[0].add(batched_binary_at_one, witness_square_at_one);
-                    coefficients[1].add(batched_binary, witness_square_quadratic);
-                    coefficients[1].add(batched_binary_delta, witness_square_linear);
-                    coefficients[2].add(batched_binary_delta, witness_square_quadratic);
+                    let delta = binary[1] - binary[0];
+                    coefficients[2].add(binary[1], witness_square_at_one);
+                    coefficients[3].add(binary[0], witness_square_quadratic);
+                    coefficients[3].add(delta, witness_square_linear);
+                    coefficients[4].add(delta, witness_square_quadratic);
                 }
             }
             coefficients.map(super::ProductSum::finish)
         };
+        self.combine_round_terms(ranges, task)
+    }
+
+    fn combine_round_terms(
+        &self,
+        ranges: Vec<Range<usize>>,
+        task: impl Fn(Range<usize>) -> [E; 5] + Send + Sync,
+    ) -> super::RoundMessage<E> {
         let partials = if ranges.len() <= 1 {
             ranges.into_iter().map(task).collect::<Vec<_>>()
         } else {
             cfg_into_iter!(ranges).map(task).collect::<Vec<_>>()
         };
-        let totals = sum_partials(E::zero(), partials);
+        let [linear_one, linear_quad, binary_one, binary_quad, binary_cubic] =
+            sum_partials(E::zero(), partials);
         super::RoundMessage {
-            at_one: totals[0],
-            quadratic: totals[1],
-            cubic: totals[2],
+            at_one: linear_one + self.binary_batching * binary_one,
+            quadratic: linear_quad + self.binary_batching * binary_quad,
+            cubic: self.binary_batching * binary_cubic,
         }
     }
 
@@ -314,7 +319,7 @@ impl<E: Field + Ring> AdditionalRelationTerms<E> {
         bound: &[E],
     ) -> super::RoundMessage<E>
     where
-        E: Unreduced,
+        E: Unreduced + 'static,
     {
         if bound.is_empty() {
             return self.round_message_compact_initial(compact_witness);
@@ -322,7 +327,29 @@ impl<E: Field + Ring> AdditionalRelationTerms<E> {
         let bound_weights =
             EqPolynomial::evals(bound).expect("compact prefix binds few coefficient challenges");
         let stride = bound_weights.len();
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon"
+        ))]
+        let projection = compact_witness
+            .aligned_bytes(0..compact_witness.len())
+            .and_then(|bytes| {
+                crate::opaque::p64::digits::DigitProjection::new(
+                    &bound_weights,
+                    bytes,
+                    compact_witness.len(),
+                )
+            });
         self.round_message_with(|index| {
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_endian = "little",
+                target_feature = "neon"
+            ))]
+            if let Some(sum) = projection.as_ref().and_then(|table| table.get(index)) {
+                return sum;
+            }
             bound_weights
                 .iter()
                 .enumerate()
@@ -346,9 +373,9 @@ impl<E: Field + Ring> AdditionalRelationTerms<E> {
     where
         E: Unreduced,
     {
-        let ranges = parent_ranges(&self.weights);
+        let ranges = parent_ranges(&self.weights, ROUND_TASK_WEIGHTS);
         let task = |range: Range<usize>| {
-            let mut coefficients = [E::SmallProduct::zero(); 6];
+            let mut coefficients = [E::SmallProduct::zero(); 10];
             for (parent, linear, binary) in parent_pairs(&self.weights[range]) {
                 let witness_at = |index| compact_witness.get(index).map_or(0, i64::from);
                 let witness = witness_at(2 * parent);
@@ -359,37 +386,23 @@ impl<E: Field + Ring> AdditionalRelationTerms<E> {
                 let witness_square_at_one = witness_at_one * (witness_at_one + 1);
                 let witness_square_linear = witness_delta * (2 * witness + 1);
                 let witness_square_quadratic = witness_delta * witness_delta;
-                let batched_binary = self.binary_batching * binary[0];
-                let batched_binary_at_one = self.binary_batching * binary[1];
-                let batched_binary_delta = self.binary_batching * binary_delta;
-
                 let terms = [
                     (0, linear[1], witness_at_one),
-                    (0, batched_binary_at_one, witness_square_at_one),
                     (2, linear_delta, witness_delta),
-                    (2, batched_binary, witness_square_quadratic),
-                    (2, batched_binary_delta, witness_square_linear),
-                    (4, batched_binary_delta, witness_square_quadratic),
+                    (4, binary[1], witness_square_at_one),
+                    (6, binary[0], witness_square_quadratic),
+                    (6, binary_delta, witness_square_linear),
+                    (8, binary_delta, witness_square_quadratic),
                 ];
                 for (slot, factor, small) in terms {
                     super::accum_small_signed(&mut coefficients, slot, factor, small);
                 }
             }
-            std::array::from_fn::<E, 3, _>(|degree| {
+            std::array::from_fn::<E, 5, _>(|degree| {
                 reduce_signed_accum::<E>(coefficients[2 * degree], coefficients[2 * degree + 1])
             })
         };
-        let partials = if ranges.len() <= 1 {
-            ranges.into_iter().map(task).collect::<Vec<_>>()
-        } else {
-            cfg_into_iter!(ranges).map(task).collect::<Vec<_>>()
-        };
-        let totals = sum_partials(E::zero(), partials);
-        super::RoundMessage {
-            at_one: totals[0],
-            quadratic: totals[1],
-            cubic: totals[2],
-        }
+        self.combine_round_terms(ranges, task)
     }
 
     pub(super) fn round_message_folded(&self, folded_witness: &[E]) -> super::RoundMessage<E>
@@ -405,7 +418,7 @@ impl<E: Field + Ring> AdditionalRelationTerms<E> {
     /// ranges are then moved together in order.
     #[tracing::instrument(skip_all, name = "additional_relation_bind")]
     pub(crate) fn bind(&mut self, challenge: E) {
-        let ranges = parent_ranges(&self.weights);
+        let ranges = parent_ranges(&self.weights, BIND_TASK_WEIGHTS);
         let mut chunks = Vec::with_capacity(ranges.len());
         let mut rest = self.weights.as_mut_slice();
         for range in &ranges {
@@ -418,19 +431,23 @@ impl<E: Field + Ring> AdditionalRelationTerms<E> {
             let (mut read, mut write) = (0usize, 0usize);
             while read < chunk.len() {
                 let parent = chunk[read].index >> 1;
-                let mut linear = E::zero();
-                let mut binary = E::zero();
-                while read < chunk.len() && chunk[read].index >> 1 == parent {
-                    let weight = chunk[read];
-                    let scale = if weight.index & 1 == 0 {
+                let left = chunk[read];
+                read += 1;
+                let (linear, binary) = if read < chunk.len() && chunk[read].index >> 1 == parent {
+                    let right = chunk[read];
+                    read += 1;
+                    (
+                        left.linear + challenge * (right.linear - left.linear),
+                        left.binary + challenge * (right.binary - left.binary),
+                    )
+                } else {
+                    let scale = if left.index & 1 == 0 {
                         even_scale
                     } else {
                         challenge
                     };
-                    linear += scale * weight.linear;
-                    binary += scale * weight.binary;
-                    read += 1;
-                }
+                    (scale * left.linear, scale * left.binary)
+                };
                 if !linear.is_zero() || !binary.is_zero() {
                     chunk[write] = SparseWeight {
                         index: parent,

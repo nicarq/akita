@@ -366,7 +366,7 @@ fn single_partial_block_preserves_the_full_position_domain() {
 
 fn assert_fold_product_and_divisibility<F, E>()
 where
-    F: Field + Ring,
+    F: Field + Ring + 'static,
     E: ExtField<F>,
 {
     let s = 64;

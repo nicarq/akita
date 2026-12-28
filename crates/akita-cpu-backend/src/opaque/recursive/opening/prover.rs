@@ -102,3 +102,43 @@ impl<E: Field + Unreduced + Fold> SumcheckInstanceProver<E> for ExtensionOpening
         }
     }
 }
+
+impl<E: Field + Unreduced + Fold + 'static> ExtensionOpeningReductionProver<E> {
+    pub(in crate::opaque) fn prepare_cpu_round(&mut self) {
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon"
+        ))]
+        for group in &mut self.groups {
+            for term in &mut group.terms {
+                if term.coeff != E::zero() {
+                    term.cached_accumulate =
+                        crate::opaque::p64::products(&term.witness, &group.factor)
+                            .map(|(c, q)| (term.coeff * c, term.coeff * q));
+                }
+            }
+        }
+    }
+
+    pub(in crate::opaque) fn fold_cpu_round(&mut self, challenge: E) {
+        for group in &mut self.groups {
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_endian = "little",
+                target_feature = "neon"
+            ))]
+            if let [term] = group.terms.as_mut_slice() {
+                if let Some((c, q)) = crate::opaque::p64::fold_products(
+                    &mut term.witness,
+                    &mut group.factor,
+                    challenge,
+                ) {
+                    term.cached_accumulate = Some((term.coeff * c, term.coeff * q));
+                    continue;
+                }
+            }
+            group.ingest_challenge(challenge);
+        }
+    }
+}

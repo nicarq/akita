@@ -159,13 +159,21 @@ fn half_product_values<E: Field>(left: [E; 2], right: [E; 2]) -> [E; 5] {
 /// six multiplications and the four combined values cost four more.
 #[inline(always)]
 #[cfg(not(debug_assertions))]
-fn arity_four_product_values<E: Field, const LANES: usize>(
+fn arity_four_product_values<E: Field + 'static, const LANES: usize>(
     left: [E; LANES],
     right: [E; LANES],
     parent_weights: ParentWeights<'_, E>,
 ) -> [E; 4] {
     accumulate_parent_values(parent_weights, |parent_index| {
         let lane = 4 * parent_index;
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon"
+        ))]
+        if let Some(values) = crate::opaque::p64::four_products(&left[lane..], &right[lane..]) {
+            return values;
+        }
         let head =
             half_product_values([left[lane], left[lane + 1]], [right[lane], right[lane + 1]]);
         let tail = half_product_values(
@@ -223,7 +231,7 @@ impl<E: Field + Ring> RoundInterpolation<E> {
 /// claim `(1 - tau) q(0) + tau q(1)`. Debug builds also sum `q(0)` directly
 /// and check it; when `tau = 1`, all builds use the direct sum.
 #[allow(clippy::too_many_arguments)]
-fn accumulate_round<E: Field + Ring + Unreduced, const LANES: usize>(
+fn accumulate_round<E: Field + 'static + Ring + Unreduced, const LANES: usize>(
     equality_prefix_weights: &[E],
     equality_suffix_weights: &[E],
     explicit_pair_count: usize,
@@ -738,11 +746,8 @@ impl<E: Field + Ring + Fold + Unreduced + 'static, const LANES: usize>
                 lane_count = LANES,
             )
             .entered();
-            let fold_context = E::precompute(challenge);
             table
-                .fold_in_place(|left, right| {
-                    std::array::from_fn(|lane| E::fold_one(&fold_context, left[lane], right[lane]))
-                })
+                .bind_lanes(challenge)
                 .expect("validated exact-prefix product state can fold");
         }
         self.rounds_completed += 1;
@@ -788,7 +793,7 @@ mod tests {
         assert!(ProductArity::new(3).is_none());
     }
 
-    fn check_interpolated_rounds<E: Field + Ring + Unreduced, const LANES: usize>(
+    fn check_interpolated_rounds<E: Field + 'static + Ring + Unreduced, const LANES: usize>(
         arity: ProductArity,
         parent_weights: &[E],
     ) {
@@ -834,7 +839,7 @@ mod tests {
         }
     }
 
-    fn check_all_arities<E: Field + Ring + Unreduced>() {
+    fn check_all_arities<E: Field + 'static + Ring + Unreduced>() {
         check_interpolated_rounds::<E, 2>(ProductArity::Two, &[E::one()]);
         check_interpolated_rounds::<E, 4>(ProductArity::Four, &[E::one()]);
         check_interpolated_rounds::<E, 8>(ProductArity::Four, &[E::one(), E::from_u64(19)]);
