@@ -826,16 +826,16 @@ impl<E: Field> PreparedProverLinearTerms<E> {
         debug_assert_eq!(self.coeff_count, 1);
         debug_assert_eq!(weights.len(), self.live_lane_count);
         let this = &*self;
+        let live = cfg_iter_mut!(weights);
+        #[cfg(feature = "parallel")]
+        let live = live.with_min_len(1024);
         if weight_scale == E::one() {
-            cfg_iter_mut!(weights)
-                .enumerate()
+            live.enumerate()
                 .for_each(|(lane, weight)| *weight += this.get(lane, 0, 1));
         } else {
-            cfg_iter_mut!(weights)
-                .enumerate()
-                .for_each(|(lane, weight)| {
-                    *weight = weight_scale * *weight + this.get(lane, 0, 1);
-                });
+            live.enumerate().for_each(|(lane, weight)| {
+                *weight = weight_scale * *weight + this.get(lane, 0, 1);
+            });
         }
         self.lane_weights = PreparedLaneWeights::Dense(Vec::new());
         self.sources.clear();

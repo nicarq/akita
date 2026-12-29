@@ -308,7 +308,10 @@ impl<E: Field + Ring + Unreduced> RelationRangeImageProver<E> {
         Ok(virtual_claim + witness * relation_weight + additional)
     }
 
-    pub(super) fn additional_round_message(&self) -> Option<RoundMessage<E>> {
+    pub(super) fn additional_round_message(&self) -> Option<RoundMessage<E>>
+    where
+        E: 'static,
+    {
         let additional = self.state.additional_relation_terms.as_ref()?;
         Some(match &self.phase {
             Phase::CompactPrefix {
@@ -328,7 +331,10 @@ impl<E: Field + Ring + Unreduced> RelationRangeImageProver<E> {
 }
 
 impl<E: Field + Ring + Unreduced> RelationRoundState<E> {
-    pub(super) fn advance_phase(&mut self, phase: &mut Phase<E>) -> Result<(), AkitaError> {
+    pub(super) fn advance_phase(&mut self, phase: &mut Phase<E>) -> Result<(), AkitaError>
+    where
+        E: 'static,
+    {
         if let Phase::CompactPrefix {
             witness,
             weights,
@@ -349,8 +355,9 @@ impl<E: Field + Ring + Unreduced> RelationRoundState<E> {
                 self.prev_norm_poly = Some(norm_poly);
                 *phase = Phase::Coefficient {
                     witness: WitnessState::FoldedSuffix(folded),
+                    relation_moments: (weights.common_alpha_factor().len() > 2)
+                        .then(|| engine.take_relation_moments()),
                     relation: CoefficientRelation::Factored(weights.take()),
-                    relation_moments: None,
                 };
             }
         }

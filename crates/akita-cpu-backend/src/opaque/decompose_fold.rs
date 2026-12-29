@@ -120,6 +120,17 @@ fn centered_coefficient_bounds<const D: usize>(rows: &[[i32; D]]) -> (i32, i32) 
     if rows.is_empty() || D == 0 {
         return (0, 0);
     }
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    if rows.as_flattened().len() <= 1 << 18 {
+        return rows
+            .as_flattened()
+            .iter()
+            .fold((i32::MAX, i32::MIN), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+    }
     cfg_fold_reduce!(
         rows,
         || (i32::MAX, i32::MIN),

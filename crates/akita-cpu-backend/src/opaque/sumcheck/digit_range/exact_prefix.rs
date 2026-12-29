@@ -1,7 +1,5 @@
 use akita_error::AkitaError;
-use jolt_field::{solinas::parallel::*, Field};
-
-const EXACT_PREFIX_SEQUENTIAL_LEN: usize = 1 << 12;
+use jolt_field::{solinas::parallel::*, Field, Fold};
 
 /// Explicit prefix of a power-of-two table followed by one implicit default value.
 pub(crate) struct ExactPrefixTable<T: Copy> {
@@ -67,6 +65,11 @@ impl<T: Copy> ExactPrefixTable<T> {
         self.explicit.len()
     }
 
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    pub(in crate::opaque::sumcheck) fn explicit_values(&self) -> &[T] {
+        &self.explicit
+    }
+
     pub(crate) fn default_value(&self) -> T {
         self.default
     }
@@ -76,52 +79,34 @@ impl<T: Copy> ExactPrefixTable<T> {
         self.explicit.get(index).copied().unwrap_or(self.default)
     }
 
-    pub(crate) fn fold_in_place(
-        &mut self,
-        fold_pair: impl Fn(T, T) -> T + Sync,
-    ) -> Result<(), AkitaError>
-    where
-        T: Send + Sync,
-    {
+    fn fold_in_place(&mut self, fold: impl FnOnce(&mut [T], T)) -> Result<(), AkitaError> {
         if self.domain_len < 2 {
             return Err(AkitaError::Internal(
                 "cannot fold a one-element exact-prefix table".to_string(),
             ));
         }
-        let next_explicit_len = self.explicit.len().div_ceil(2);
-        let explicit_len = self.explicit.len();
-        let default = self.default;
-        const CHUNK: usize = 2048;
-        if next_explicit_len <= EXACT_PREFIX_SEQUENTIAL_LEN {
-            for i in 0..next_explicit_len {
-                self.explicit[i] = fold_pair(
-                    self.explicit[2 * i],
-                    self.explicit.get(2 * i + 1).copied().unwrap_or(default),
-                );
-            }
-        } else {
-            cfg_chunks_mut!(self.explicit, 2 * CHUNK).for_each(|chunk| {
-                for i in 0..chunk.len().div_ceil(2) {
-                    chunk[i] = fold_pair(
-                        chunk[2 * i],
-                        chunk.get(2 * i + 1).copied().unwrap_or(default),
-                    );
-                }
-            });
-            for src in (2 * CHUNK..explicit_len).step_by(2 * CHUNK) {
-                let len = CHUNK.min((explicit_len - src).div_ceil(2));
-                self.explicit.copy_within(src..src + len, src / 2);
-            }
-        }
-
-        self.default = fold_pair(self.default, self.default);
-        self.explicit.truncate(next_explicit_len);
+        fold(&mut self.explicit, self.default);
+        self.explicit.truncate(self.explicit.len().div_ceil(2));
         self.domain_len /= 2;
         Ok(())
     }
 
     pub(crate) fn final_value(&self) -> Option<T> {
         (self.domain_len == 1).then(|| self.value_or_default(0))
+    }
+}
+
+impl<E: Fold + 'static> ExactPrefixTable<E> {
+    pub(crate) fn bind(&mut self, r: E) -> Result<(), AkitaError> {
+        self.fold_in_place(|values, default| {
+            super::super::bind::rows(values.as_chunks_mut::<1>().0, [default], r);
+        })
+    }
+}
+
+impl<E: Fold + 'static, const LANES: usize> ExactPrefixTable<[E; LANES]> {
+    pub(super) fn bind_lanes(&mut self, r: E) -> Result<(), AkitaError> {
+        self.fold_in_place(|values, default| super::super::bind::rows(values, default, r))
     }
 }
 
@@ -231,9 +216,7 @@ mod tests {
                 let mut padded = explicit;
                 padded.resize(domain_len, default);
                 while padded.len() > 1 {
-                    compact
-                        .fold_in_place(|left, right| left + challenge * (right - left))
-                        .unwrap();
+                    compact.bind(challenge).unwrap();
                     for pair_index in 0..padded.len() / 2 {
                         let left = padded[2 * pair_index];
                         let right = padded[2 * pair_index + 1];
@@ -251,12 +234,8 @@ mod tests {
         let domain_len = 1 << 16;
         let challenge = F::from_u64(17);
         let default = F::from_u64(91);
-        let output_boundaries = [
-            EXACT_PREFIX_SEQUENTIAL_LEN,
-            2 * EXACT_PREFIX_SEQUENTIAL_LEN,
-            4 * EXACT_PREFIX_SEQUENTIAL_LEN,
-            8 * EXACT_PREFIX_SEQUENTIAL_LEN,
-        ];
+        let output_boundaries =
+            [1, 2, 4, 8].map(|n| n * crate::opaque::sumcheck::bind::SEQUENTIAL_PAIRS);
         let explicit_lengths = output_boundaries.into_iter().flat_map(|boundary| {
             [
                 2 * boundary - 1,
@@ -273,9 +252,7 @@ mod tests {
             let mut expected = explicit;
             expected.resize(domain_len, default);
 
-            compact
-                .fold_in_place(|left, right| left + challenge * (right - left))
-                .unwrap();
+            compact.bind(challenge).unwrap();
             for pair_index in 0..domain_len / 2 {
                 let left = expected[2 * pair_index];
                 let right = expected[2 * pair_index + 1];

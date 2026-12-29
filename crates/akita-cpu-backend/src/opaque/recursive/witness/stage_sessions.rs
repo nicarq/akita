@@ -96,11 +96,13 @@ where
     E: Field + jolt_field::Unreduced + jolt_field::Fold + 'static,
 {
     let num_terms = group.num_terms();
+    let mut prover = crate::opaque::recursive::opening::ExtensionOpeningReductionProver::new(
+        vec![group],
+        input_claim,
+    )?;
+    prover.prepare_cpu_round();
     Ok(CpuExtensionOpeningSession {
-        prover: crate::opaque::recursive::opening::ExtensionOpeningReductionProver::new(
-            vec![group],
-            input_claim,
-        )?,
+        prover,
         claim: input_claim,
         next_round: 0,
         pending: None,
@@ -118,7 +120,7 @@ pub(crate) fn cpu_extension_opening_session_from_witnesses<F, E>(
     input_claim: E,
 ) -> Result<Box<dyn crate::opaque::eor::ExtensionOpeningSession<E>>, AkitaError>
 where
-    F: Field + CanonicalEncoding,
+    F: Field + CanonicalEncoding + 'static,
     E: ExtField<F>
         + jolt_field::Unreduced
         + jolt_field::Fold
@@ -145,7 +147,7 @@ pub(super) fn cpu_witness_eor_session_from_witnesses<F, E>(
     input_claim: E,
 ) -> Result<CpuExtensionOpeningSession<E>, AkitaError>
 where
-    F: Field + CanonicalEncoding,
+    F: Field + CanonicalEncoding + 'static,
     E: ExtField<F>
         + jolt_field::Unreduced
         + jolt_field::Fold
@@ -168,10 +170,26 @@ where
             )
         })
         .collect();
-    let factor = crate::arithmetic::extension_opening_reduction::tensor_equality_factor_evals::<
-        F,
-        E,
-    >(tail_point, eta)?;
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ))]
+    let projected = crate::opaque::p64::tensor::factors::<F, E>(tail_point, eta);
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    )))]
+    let projected = None;
+    let factor = match projected {
+        Some(values) => values,
+        None => {
+            crate::arithmetic::extension_opening_reduction::tensor_equality_factor_evals::<F, E>(
+                tail_point, eta,
+            )?
+        }
+    };
     let group =
         crate::opaque::recursive::opening::ExtensionOpeningReductionGroup::new(terms, factor)?
             .extend_cylindrically(extra_point)?;
@@ -180,7 +198,7 @@ where
 
 impl<E> crate::opaque::eor::ExtensionOpeningSession<E> for CpuExtensionOpeningSession<E>
 where
-    E: Field + jolt_field::Unreduced + jolt_field::Fold,
+    E: Field + jolt_field::Unreduced + jolt_field::Fold + 'static,
 {
     fn num_rounds(&self) -> usize {
         akita_sumcheck::SumcheckInstanceProver::num_rounds(&self.prover)
@@ -230,11 +248,7 @@ where
             AkitaError::InvalidInput("extension-opening session challenge arrived early".into())
         })?;
         self.claim = polynomial.evaluate(challenge);
-        akita_sumcheck::SumcheckInstanceProver::ingest_challenge(
-            &mut self.prover,
-            round,
-            challenge,
-        );
+        self.prover.fold_cpu_round(challenge);
         self.next_round += 1;
         Ok(())
     }

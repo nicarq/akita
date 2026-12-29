@@ -44,7 +44,8 @@ fn decompose_opening_rows<F: Field + CanonicalEncoding, const D: usize>(
     let mut offset = 0usize;
     for folded_rows in pre_folded_e {
         for row in *folded_rows {
-            row.balanced_decompose_pow2_i8_into_with_params(
+            crate::sources::block_digits::write_balanced_planes(
+                row.coefficients(),
                 &mut e_hat.typed_planes_mut::<D>()?[offset..offset + depth_open],
                 &params,
             );
@@ -112,7 +113,10 @@ impl<F: Field + CanonicalEncoding> PreparedOpeningWitness<F> {
         challenges: akita_types::GroupFoldChallenges,
         inner_relation: crate::opaque::OpaqueInnerRelationState<F>,
         role_dims: akita_params::CommitmentRingDims,
-    ) -> Result<RingRelationGroupWitness<F>, AkitaError> {
+    ) -> Result<RingRelationGroupWitness<F>, AkitaError>
+    where
+        F: 'static,
+    {
         match (self.kind, challenges) {
             (
                 ConsumerOpeningKind::EvaluationTrace { e_folded },

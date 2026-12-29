@@ -3,9 +3,8 @@ use crate::opaque::sumcheck::par_fold_by_grain;
 
 #[allow(clippy::too_many_arguments)]
 fn fold_lane_and_compute_next_round<
-    E: Field + Ring + Unreduced,
+    E: Field + Ring + Unreduced + 'static,
     const SKIP_LINEAR: bool,
-    const SKIP_RELATION: bool,
 >(
     linear_lane: &PreparedLinearLane<'_, E>,
     source: &[E],
@@ -19,6 +18,7 @@ fn fold_lane_and_compute_next_round<
     first_bits: usize,
     block_size: usize,
 ) -> ([E; 3], RoundMessage<E>) {
+    let bound = super::super::bind::fold_tile(source, target, &challenge);
     let next_coeff_count = target.len();
     let next_coefficient_half = next_coeff_count / 2;
     let equality_address_base = lane * next_coefficient_half;
@@ -39,27 +39,30 @@ fn fold_lane_and_compute_next_round<
 
         for coefficient_pair in blk..blk_end {
             let left = 2 * coefficient_pair;
-            let source_base = 2 * left;
-            let w0 =
-                source[source_base] + challenge * (source[source_base + 1] - source[source_base]);
-            let w1 = source[source_base + 2]
-                + challenge * (source[source_base + 3] - source[source_base + 2]);
-            target[left] = w0;
-            target[left + 1] = w1;
+            let [w0, w1] = if bound {
+                [target[left], target[left + 1]]
+            } else {
+                let source_base = 2 * left;
+                let w0 = source[source_base]
+                    + challenge * (source[source_base + 1] - source[source_base]);
+                let w1 = source[source_base + 2]
+                    + challenge * (source[source_base + 3] - source[source_base + 2]);
+                target[left] = w0;
+                target[left + 1] = w1;
+                [w0, w1]
+            };
             let dw = w1 - w0;
 
             let j_low = (equality_address_base + coefficient_pair) & (e_first.len() - 1);
             let e_in = e_first[j_low];
             inner_virt.add(w0, dw, e_in);
 
-            if !SKIP_RELATION {
-                let p0 = next_alpha_factor[left] * lane_weight;
-                let p1 = next_alpha_factor[left + 1] * lane_weight;
-                let (t0, t1) = linear_lane.pair(left);
-                let q0 = p0 + t0;
-                let q1 = p1 + t1;
-                relation.add_pair(w1, dw, q0, q1);
-            }
+            let p0 = next_alpha_factor[left] * lane_weight;
+            let p1 = next_alpha_factor[left + 1] * lane_weight;
+            let (t0, t1) = linear_lane.pair(left);
+            let q0 = p0 + t0;
+            let q1 = p1 + t1;
+            relation.add_pair(w1, dw, q0, q1);
         }
 
         let e_out = e_second[j_high];
@@ -70,7 +73,7 @@ fn fold_lane_and_compute_next_round<
     (virt.totals(), relation.finish())
 }
 
-impl<E: Field + Ring + Unreduced> RelationRoundState<E> {
+impl<E: Field + Ring + Unreduced + 'static> RelationRoundState<E> {
     #[tracing::instrument(
         skip_all,
         name = "RelationRangeImageProver::fuse_folded_coefficients_and_compute_next_round"
@@ -84,14 +87,14 @@ impl<E: Field + Ring + Unreduced> RelationRoundState<E> {
     ) -> (Vec<E>, NormRoundTerms<'_, E>, RoundMessage<E>) {
         let recovery = self.split_eq.prepare_linear_q_recovery();
         let (output, norm, relation) = if recovery.is_some() {
-            self.fuse_folded_coefficients_with::<true, false>(
+            self.fuse_folded_coefficients_with::<true>(
                 folded_witness,
                 weights,
                 next_alpha_factor,
                 challenge,
             )
         } else {
-            self.fuse_folded_coefficients_with::<false, false>(
+            self.fuse_folded_coefficients_with::<false>(
                 folded_witness,
                 weights,
                 next_alpha_factor,
@@ -108,30 +111,62 @@ impl<E: Field + Ring + Unreduced> RelationRoundState<E> {
     pub(super) fn fuse_folded_coefficients_and_compute_next_round_norm_terms(
         &self,
         folded_witness: &[E],
-        weights: &RelationWeightFactorization<E>,
-        next_alpha_factor: &[E],
         challenge: E,
     ) -> (Vec<E>, NormRoundTerms<'_, E>) {
         let recovery = self.split_eq.prepare_linear_q_recovery();
-        let (output, norm, _) = if recovery.is_some() {
-            self.fuse_folded_coefficients_with::<true, true>(
-                folded_witness,
-                weights,
-                next_alpha_factor,
-                challenge,
-            )
+        let (output, norm) = if recovery.is_some() {
+            self.fold_norm_rows::<true>(folded_witness, challenge)
         } else {
-            self.fuse_folded_coefficients_with::<false, true>(
-                folded_witness,
-                weights,
-                next_alpha_factor,
-                challenge,
-            )
+            self.fold_norm_rows::<false>(folded_witness, challenge)
         };
         (output, NormRoundTerms::from_totals(norm, recovery))
     }
 
-    fn fuse_folded_coefficients_with<const SKIP_LINEAR: bool, const SKIP_RELATION: bool>(
+    fn fold_norm_rows<const SKIP_LINEAR: bool>(
+        &self,
+        folded_witness: &[E],
+        challenge: E,
+    ) -> (Vec<E>, [E; 3]) {
+        debug_assert!(self.in_coefficient_round());
+        debug_assert!(self.current_coefficient_width() >= 2);
+        debug_assert!(folded_witness.len().is_multiple_of(4));
+        let (e_first, e_second) = self.split_eq.remaining_eq_tables();
+        let mut output = vec![E::zero(); folded_witness.len() / 2];
+        let row_len = 2 * e_first.len();
+        let fold = |mut total: FieldNorm<E, SKIP_LINEAR>, (row, out): (usize, &mut [E])| {
+            let start = row * 2 * row_len;
+            let input = &folded_witness[start..start + 2 * out.len()];
+            if !super::super::bind::fold_tile(input, out, &challenge) {
+                for (dst, &[a, b]) in out.iter_mut().zip(input.as_chunks::<2>().0) {
+                    *dst = a + challenge * (b - a);
+                }
+            }
+            let pairs = out.as_chunks::<2>().0;
+            let weights = &e_first[..pairs.len()];
+            let terms = ProductNorm::<E, SKIP_LINEAR>::block(pairs, weights).unwrap_or_else(|| {
+                let mut acc = ProductNorm::<E, SKIP_LINEAR>::zero();
+                for (&[a, b], &weight) in pairs.iter().zip(weights) {
+                    acc.add(a, b - a, weight);
+                }
+                acc.reduce()
+            });
+            total.scaled_add(e_second[row], terms);
+            total
+        };
+        let norm = par_fold_by_grain(
+            cfg_chunks_mut!(output, row_len).enumerate(),
+            e_first.len(),
+            FieldNorm::<E, SKIP_LINEAR>::zero,
+            fold,
+            |mut a, b| {
+                a.merge(b);
+                a
+            },
+        );
+        (output, norm.totals())
+    }
+
+    fn fuse_folded_coefficients_with<const SKIP_LINEAR: bool>(
         &self,
         folded_witness: &[E],
         weights: &RelationWeightFactorization<E>,
@@ -154,17 +189,9 @@ impl<E: Field + Ring + Unreduced> RelationRoundState<E> {
         let fold = |mut totals, (lane, target)| {
             let source_start = lane * old_coeff_count;
             let source = &folded_witness[source_start..source_start + old_coeff_count];
-            let lane_weight = if SKIP_RELATION {
-                E::zero()
-            } else {
-                weights.relation_lane_weights()[lane]
-            };
-            let linear_lane = if SKIP_RELATION {
-                PreparedLinearLane::zero()
-            } else {
-                self.linear_terms.resolve_lane(lane)
-            };
-            let terms = fold_lane_and_compute_next_round::<E, SKIP_LINEAR, SKIP_RELATION>(
+            let lane_weight = weights.relation_lane_weights()[lane];
+            let linear_lane = self.linear_terms.resolve_lane(lane);
+            let terms = fold_lane_and_compute_next_round::<E, SKIP_LINEAR>(
                 &linear_lane,
                 source,
                 target,

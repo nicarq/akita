@@ -13,7 +13,7 @@ pub(crate) struct CompiledStage2Weights<E: Field> {
     pub binary_intervals: Vec<Range<usize>>,
 }
 
-impl<E: Field> CompiledStage2Weights<E> {
+impl<E: Field + 'static> CompiledStage2Weights<E> {
     /// Incorporate one dense response-norm table into the existing Stage 2 state.
     ///
     /// Reduced evaluations can absorb the addend in place. Quotient-factored
@@ -27,7 +27,16 @@ impl<E: Field> CompiledStage2Weights<E> {
                         "response norm weights exceed the reduced relation destination".into(),
                     )
                 })?;
-                for (destination, weight) in destination.iter_mut().zip(weights) {
+                #[cfg(all(
+                    target_arch = "aarch64",
+                    target_endian = "little",
+                    target_feature = "neon"
+                ))]
+                let (destination, weights) = {
+                    let done = crate::opaque::p64::accumulate(destination, &weights, 1);
+                    (&mut destination[done..], &weights[done..])
+                };
+                for (destination, weight) in destination.iter_mut().zip(weights.iter().copied()) {
                     *destination += weight;
                 }
             }
@@ -181,13 +190,41 @@ fn factor_response_norm_weights<E: Field + Ring>(
     }))
 }
 
+fn merge_response_lanes<E: Field + Ring + 'static>(
+    destination: &mut [E],
+    point: &[E],
+    families: &[EqPairTensorFamily<E>],
+    len: usize,
+) -> Result<bool, AkitaError> {
+    const WIDTH: usize = 64;
+    if families.len() != 1
+        || len > akita_algebra::offset_eq::MAX_COMPACT_STRIDE_TERMS / 4
+        || len > destination.len()
+    {
+        return Ok(false);
+    }
+    let Some(factors) = factor_response_norm_weights(point, families, len, WIDTH)? else {
+        return Ok(false);
+    };
+    let coefficients = &factors.coefficient_weights;
+    for (dst, weight) in destination[..len]
+        .chunks_exact_mut(WIDTH)
+        .zip(factors.lane_weights)
+    {
+        if !weight.is_zero() {
+            crate::opaque::sumcheck::bind::add_scaled(dst, coefficients, weight);
+        }
+    }
+    Ok(true)
+}
+
 pub(crate) fn compile_stage2_weights<F, E>(
     setup: &AkitaExpandedSetup<F>,
     plan: &ValidatedRelationSessionPlan<'_, F, E>,
 ) -> Result<CompiledStage2Weights<E>, AkitaError>
 where
     F: Field + CanonicalEncoding + akita_serialization::AkitaSerialize,
-    E: FpExtEncoding<F> + ExtField<F> + MulBaseUnreduced<F> + Ring,
+    E: FpExtEncoding<F> + ExtField<F> + MulBaseUnreduced<F> + Ring + 'static,
 {
     let request = plan.relation();
     let parameters = request.parameters;
@@ -213,7 +250,7 @@ where
             "Stage 2 geometry differs from its relation".into(),
         ));
     }
-    let ordinary = match parameters.ring_relation_mode {
+    let ordinary = || match parameters.ring_relation_mode {
         akita_params::RingRelationMode::QuotientLift => {
             let weights = build_relation_lane_weights(RelationLaneWeightInputs {
                 setup: RelationSetupSource::Matrix(setup),
@@ -233,7 +270,9 @@ where
                     akita_prover::backend::Stage2OpeningDescription::EvaluationTrace { .. } => None,
                 },
             })?;
-            RelationWeightDescription::QuotientFactored(weights.into_factorization()?)
+            Ok(RelationWeightDescription::QuotientFactored(
+                weights.into_factorization()?,
+            ))
         }
         akita_params::RingRelationMode::ReducedEvaluation => {
             if request
@@ -254,25 +293,27 @@ where
                 request.opening_source_len,
                 request.opening_ring_dimension,
                 request.relation_plan,
-            )?
+            )
         }
     };
-    let linear = if parameters.payload_mode.is_compressed()
+    let (ordinary, linear) = if parameters.payload_mode.is_compressed()
         && parameters.ring_relation_mode == akita_params::RingRelationMode::QuotientLift
     {
-        let weights = akita_types::build_compression_relation_weights(
-            setup,
-            instance,
-            request.alpha,
-            parameters,
-            request.tau1,
-            &layout,
-            request.opening_ring_dimension,
-            plan.domain_len(),
-        )?;
-        weights.into_sparse_entries()?
+        independent_weights(ordinary, || {
+            let weights = akita_types::build_compression_relation_weights(
+                setup,
+                instance,
+                request.alpha,
+                parameters,
+                request.tau1,
+                &layout,
+                request.opening_ring_dimension,
+                plan.domain_len(),
+            )?;
+            weights.into_sparse_entries()
+        })?
     } else {
-        Vec::new()
+        (ordinary()?, Vec::new())
     };
     let binary_intervals = if parameters.payload_mode.is_compressed() {
         akita_types::NegativeBinarySupport::new(&layout, plan.domain_len())?
@@ -308,7 +349,12 @@ where
                 plan.witness_len(),
                 weights.common_alpha_factor().len(),
             )?,
-            RelationWeightDescription::ReducedEvaluations { .. } => None,
+            RelationWeightDescription::ReducedEvaluations { evaluations, .. } => {
+                if merge_response_lanes(evaluations, norm.point, &families, plan.witness_len())? {
+                    return Ok(compiled);
+                }
+                None
+            }
         };
         if let Some(factors) = factorized {
             compiled.response_norm = Some(factors);
@@ -355,6 +401,31 @@ mod tests {
             ],
         )
         .expect("valid response-norm family")
+    }
+
+    #[test]
+    fn response_lanes_add_to_existing_weights_and_preserve_padding() {
+        let point: Vec<_> = (1..=10).map(extension).collect();
+        let equality = OffsetEqWindow::new(&point).unwrap();
+        let family =
+            response_norm_family(64, 128, 3, 256, 128, vec![extension(3), extension(7)], 128);
+        let families = std::slice::from_ref(&family);
+        let mut destination = vec![extension(13); 1024];
+        let mut expected = destination.clone();
+        for (weight, x) in expected
+            .iter_mut()
+            .zip(materialize_eq_tensor_left(&equality, families, 896).unwrap())
+        {
+            *weight += x;
+        }
+        assert!(merge_response_lanes(&mut destination, &point, families, 896).unwrap());
+        assert_eq!(destination, expected);
+        assert!(!merge_response_lanes(&mut destination, &point, families, 895).unwrap());
+        assert!(
+            !merge_response_lanes(&mut destination, &point, &[family.clone(), family], 896)
+                .unwrap()
+        );
+        assert_eq!(destination, expected);
     }
 
     fn assert_response_norm_factor_matches_dense(

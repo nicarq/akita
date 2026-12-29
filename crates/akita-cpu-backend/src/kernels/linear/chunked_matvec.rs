@@ -14,7 +14,15 @@ pub(super) fn base_tile_width<W: PrimeWidth, const K: usize, const D: usize>(
         .saturating_mul(K)
         .saturating_mul(D)
         .saturating_mul(size_of::<W>());
-    (TARGET_L2_CACHE_BYTES / bytes_per_column).max(1)
+    let budget = if cfg!(all(target_arch = "aarch64", feature = "parallel"))
+        && K == 3
+        && size_of::<W>() == 4
+    {
+        192 * 1024
+    } else {
+        TARGET_L2_CACHE_BYTES
+    };
+    (budget / bytes_per_column).max(1)
 }
 
 /// Shared one-shot/chunked driver for block-shaped CRT matvecs that produce
