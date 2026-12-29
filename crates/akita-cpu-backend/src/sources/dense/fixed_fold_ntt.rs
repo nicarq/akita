@@ -1,6 +1,10 @@
 //! Frequency-major cache for an immutable source with a subring fold challenge.
 
 use super::poly::FoldWords;
+#[cfg(akita_cuda)]
+use crate::gpu::cuda;
+#[cfg(akita_fold_metal)]
+use crate::gpu::{completed, opened, shader};
 use crate::sources::poly_helpers::ValidatedSparseChallenges;
 use akita_algebra::ntt::butterfly::{forward_ntt, inverse_ntt};
 use akita_algebra::ntt::tables::Q64_PRIMES;
@@ -32,7 +36,7 @@ pub(super) struct FixedFoldNtt {
     live_rings: usize,
     blocks: usize,
     #[cfg(akita_fold_metal)]
-    metal: std::sync::OnceLock<Option<MetalKey>>,
+    metal: std::sync::OnceLock<MetalKey>,
     // [position][digit][frequency][block][residue]
     spectra: Option<Vec<u32>>,
     twiddles: NttTwiddles<i32, SUBRING_D>,
@@ -54,10 +58,10 @@ unsafe impl Sync for MetalKey {}
 impl Drop for MetalKey {
     fn drop(&mut self) {
         unsafe extern "C" {
-            fn akita_metal_fold_release(key: *mut std::ffi::c_void);
+            fn pgl_akita_metal_fold_release(key: *mut std::ffi::c_void);
         }
         // SAFETY: The retained buffer is released once before its host storage drops.
-        unsafe { akita_metal_fold_release(self.0.as_ptr()) }
+        unsafe { pgl_akita_metal_fold_release(self.0.as_ptr()) }
     }
 }
 
@@ -89,7 +93,19 @@ impl FixedFoldNtt {
                 "fixed fold NTT requires positions and a field of at most 64 bits".into(),
             ));
         }
-        let blocks = rings.len().div_ceil(positions);
+        let mut cache = Self::without_spectra(rings.len(), positions);
+        #[cfg(any(akita_packing_sme, akita_fold_metal))]
+        {
+            cache.packing = super::packing_sme::PackingStripes::new(rings, positions);
+        }
+        if rings.len() <= 1 << 15 {
+            cache.spectra = Some(cache.build_spectra(rings)?);
+        }
+        Ok(cache)
+    }
+
+    /// The fold of a source of `live_rings` rings, whose spectra the caller does not keep.
+    pub(super) fn without_spectra(live_rings: usize, positions: usize) -> Self {
         let dot: Dot = dot_scalar;
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         let dot = if akita_algebra::ntt::neon::use_neon_ntt() {
@@ -97,10 +113,10 @@ impl FixedFoldNtt {
         } else {
             dot
         };
-        let mut cache = Self {
+        Self {
             positions,
-            live_rings: rings.len(),
-            blocks,
+            live_rings,
+            blocks: live_rings.div_ceil(positions),
             #[cfg(akita_fold_metal)]
             metal: std::sync::OnceLock::new(),
             spectra: None,
@@ -108,12 +124,8 @@ impl FixedFoldNtt {
             ntt: NttKernelPlan::detect::<i32>(),
             dot,
             #[cfg(any(akita_packing_sme, akita_fold_metal))]
-            packing: super::packing_sme::PackingStripes::new(rings, positions),
-        };
-        if rings.len() <= 1 << 15 {
-            cache.spectra = Some(cache.build_spectra(rings)?);
+            packing: None,
         }
-        Ok(cache)
     }
 
     fn build_spectra<F: Field + CanonicalEncoding>(
@@ -165,15 +177,17 @@ impl FixedFoldNtt {
         Ok(spectra)
     }
 
+    /// Fill `output` on the GPU. Returns `false`, leaving `output` as it was,
+    /// for a shape that the kernel does not serve.
     #[cfg(akita_fold_metal)]
-    fn metal_fold<const D: usize>(
+    fn gpu_fold<const D: usize>(
         &self,
         spectra: Option<&[u32]>,
         range: &Range<usize>,
         weights: &[i32],
         output: &mut [[i32; D]],
         raw_words: Option<&FoldWords<'_>>,
-    ) -> bool {
+    ) -> Result<bool, AkitaError> {
         #[repr(C)]
         struct Shape {
             blocks: u32,
@@ -183,12 +197,12 @@ impl FixedFoldNtt {
             prime: [i32; 4],
         }
         unsafe extern "C" {
-            fn akita_metal_fold_key(
+            fn pgl_akita_metal_fold_key(
                 source: *const std::ffi::c_char,
                 keys: *const i32,
                 bytes: usize,
             ) -> *mut std::ffi::c_void;
-            fn akita_metal_raw_ntt(
+            fn pgl_akita_metal_raw_ntt(
                 source: *const std::ffi::c_char,
                 key: *mut std::ffi::c_void,
                 words: *const u64,
@@ -198,7 +212,7 @@ impl FixedFoldNtt {
                 tables: *const i32,
                 out: *mut i32,
             ) -> i32;
-            fn akita_metal_fold(
+            fn pgl_akita_metal_fold(
                 key: *mut std::ffi::c_void,
                 shape: *const Shape,
                 weights: *const i32,
@@ -207,18 +221,18 @@ impl FixedFoldNtt {
             ) -> i32;
         }
         let Ok(blocks) = u32::try_from(self.blocks) else {
-            return false;
+            return Ok(false);
         };
         let Ok(rows) = u32::try_from(output.len()) else {
-            return false;
+            return Ok(false);
         };
         if D != RING_D
             || rows > u32::MAX / 4096
             || blocks > u32::MAX / 128
             || range.end > self.blocks
-            || range.start > range.end
+            || range.start >= range.end
         {
-            return false;
+            return Ok(false);
         }
         let shape = Shape {
             blocks,
@@ -235,28 +249,28 @@ impl FixedFoldNtt {
             .iter()
             .map(|&x| PRIME.from_canonical(x).raw())
             .collect();
-        const SOURCE: &str = concat!(include_str!("fixed_fold.metal"), "\0");
         let Some(spectra) = spectra else {
             let Some(raw) = raw_words else {
-                return false;
+                return Ok(false);
             };
             let Some(words) = self
                 .live_rings
                 .checked_mul(RING_D)
                 .and_then(|n| raw.as_slice().get(..n))
             else {
-                return false;
+                return Ok(false);
             };
             let registered = match raw {
-                FoldWords::Shared(owner) => {
-                    self.packing.as_ref().and_then(|pack| pack.metal_key(owner))
-                }
+                FoldWords::Shared(owner) => match &self.packing {
+                    Some(packing) => packing.metal_key(owner)?,
+                    None => None,
+                },
                 FoldWords::Borrowed(_) => None,
             };
             // SAFETY: The live canonical prefix is borrowed until the synchronous command completes.
-            return unsafe {
-                akita_metal_raw_ntt(
-                    SOURCE.as_ptr().cast(),
+            completed("subring fold", unsafe {
+                pgl_akita_metal_raw_ntt(
+                    shader::FOLD.as_ptr().cast(),
                     registered.map_or(std::ptr::null_mut(), |key| key.handle.as_ptr()),
                     words.as_ptr(),
                     std::mem::size_of_val(words),
@@ -264,32 +278,83 @@ impl FixedFoldNtt {
                     weights.as_ptr(),
                     tables.as_ptr().cast(),
                     output.as_mut_ptr().cast(),
-                ) != 0
-            };
+                )
+            })?;
+            return Ok(true);
         };
-        let Some(key) = self.metal.get_or_init(|| {
+        let key = if let Some(key) = self.metal.get() {
+            key
+        } else {
             // SAFETY: The key allocation is immutable and belongs to this struct for the handle's lifetime.
-            let handle = unsafe {
-                akita_metal_fold_key(
-                    SOURCE.as_ptr().cast(),
+            let handle = opened("fold key", unsafe {
+                pgl_akita_metal_fold_key(
+                    shader::FOLD.as_ptr().cast(),
                     spectra.as_ptr().cast(),
                     std::mem::size_of_val(spectra),
                 )
-            };
-            std::ptr::NonNull::new(handle).map(MetalKey)
-        }) else {
-            return false;
+            })?;
+            let key = MetalKey(handle);
+            self.metal.get_or_init(|| key)
         };
         // SAFETY: Each input is live until the synchronous dispatch completes. The output holds rows * D words and has an exclusive borrow.
-        unsafe {
-            akita_metal_fold(
+        completed("subring fold", unsafe {
+            pgl_akita_metal_fold(
                 key.0.as_ptr(),
                 &shape,
                 weights.as_ptr(),
                 tables.as_ptr().cast(),
                 output.as_mut_ptr().cast(),
-            ) != 0
+            )
+        })?;
+        Ok(true)
+    }
+
+    /// Fill `output` on the GPU. Returns `false`, leaving `output` as it was,
+    /// for a shape that the kernel does not serve.
+    ///
+    /// The kernel transforms the source on every fold, so it needs no spectra.
+    #[cfg(akita_cuda)]
+    fn gpu_fold<const D: usize>(
+        &self,
+        _spectra: Option<&[u32]>,
+        range: &Range<usize>,
+        weights: &[i32],
+        output: &mut [[i32; D]],
+        raw_words: Option<&FoldWords<'_>>,
+    ) -> Result<bool, AkitaError> {
+        let Some(raw) = raw_words else {
+            return Ok(false);
+        };
+        if D != RING_D || range.is_empty() || range.end > self.blocks {
+            return Ok(false);
         }
+        let shape = akita_cuda::FoldShape {
+            blocks: self.blocks,
+            begin: range.start,
+            end: range.end,
+            positions: self.positions,
+        };
+        let prime = [PRIME.p, PRIME.pinv, PRIME.mont, PRIME.montsq];
+        let tables = self
+            .twiddles
+            .negacyclic_tables()
+            .map(|table| table.map(MontCoeff::raw));
+        let weights: Vec<_> = weights
+            .iter()
+            .map(|&x| PRIME.from_canonical(x).raw())
+            .collect();
+        cuda("subring fold", |device| {
+            let uploaded;
+            let source = match raw {
+                FoldWords::Held(source) => *source,
+                _ => {
+                    uploaded = akita_cuda::Source::new(device, raw.as_slice())?;
+                    &uploaded
+                }
+            };
+            source.fold(shape, prime, &weights, &tables, output.as_flattened_mut())
+        })?;
+        Ok(true)
     }
 
     fn fill_cpu<const D: usize>(
@@ -333,17 +398,15 @@ impl FixedFoldNtt {
         &self,
         challenges: &[SparseChallenge],
         chunks: &[Range<usize>],
-        metal_kernels: bool,
+        gpu_kernels: bool,
         raw_words: Option<&FoldWords<'_>>,
     ) -> Result<Option<Vec<Vec<[i32; D]>>>, AkitaError> {
-        #[cfg(not(akita_fold_metal))]
-        let _ = (metal_kernels, raw_words);
+        #[cfg(not(akita_gpu))]
+        let _ = (gpu_kernels, raw_words);
         let spectra = self.spectra.as_deref();
         if D != RING_D
             || (spectra.is_none()
-                && (!cfg!(akita_fold_metal)
-                    || !metal_kernels
-                    || raw_words.is_none_or(|raw| raw.as_slice().is_empty())))
+                && (!cfg!(akita_gpu) || !gpu_kernels || raw_words.is_none_or(FoldWords::is_empty)))
         {
             return Ok(None);
         }
@@ -415,10 +478,9 @@ impl FixedFoldNtt {
         let mut rows = Vec::with_capacity(chunks.len());
         for blocks in active_chunks {
             let mut part = zero_vec(width, [0i32; D])?;
-            #[cfg(akita_fold_metal)]
-            if metal_kernels
-                && !blocks.is_empty()
-                && self.metal_fold(spectra, &blocks, &spectrum_challenges, &mut part, raw_words)
+            #[cfg(akita_gpu)]
+            if gpu_kernels
+                && self.gpu_fold(spectra, &blocks, &spectrum_challenges, &mut part, raw_words)?
             {
                 rows.push(part);
                 continue;
@@ -495,10 +557,10 @@ mod packing_tests;
 #[path = "../../../tests/unit/cpu_fixed_fold.rs"]
 mod cpu_tests;
 
-#[cfg(all(test, akita_fold_metal))]
-#[path = "../../../tests/unit/metal_fixed_fold.rs"]
-mod metal_tests;
+#[cfg(all(test, akita_gpu))]
+#[path = "../../../tests/unit/gpu_fixed_fold.rs"]
+mod gpu_tests;
 
-#[cfg(all(test, akita_fold_metal))]
-#[path = "../../../tests/unit/metal_key_layout.rs"]
-mod metal_key_layout_tests;
+#[cfg(all(test, akita_gpu))]
+#[path = "../../../tests/unit/gpu_key_layout.rs"]
+mod gpu_key_layout_tests;

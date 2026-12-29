@@ -27,6 +27,9 @@ akita-params = { version = "0.1.0", path = "../akita-params", default-features =
 rayon = { version = "1.10", optional = true }
 tracing = "0.1"
 
+[target.x86_64-unknown-linux-gnu.dependencies]
+akita-cuda = { version = "0.1.0", path = "../akita-cuda", optional = true }
+
 [dev-dependencies]
 akita-params = { version = "0.1.0", path = "../akita-params", default-features = false, features = [
   "test-support",
@@ -73,6 +76,8 @@ logging-transcript = [
 ]
 response-model-diagnostics = ["akita-prover/response-model-diagnostics"]
 disk-persistence = []
+# NVIDIA kernels on x86-64 Linux. Other targets ignore it.
+cuda = ["dep:akita-cuda"]
 parallel = [
   "jolt-poly/parallel",
   "akita-prover/parallel",

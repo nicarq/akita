@@ -18,11 +18,16 @@ static id<MTLBuffer> borrow_pages(id<MTLDevice> device, const void *data, size_t
                                 deallocator:nil];
 }
 
+static id<MTLBuffer> share_bytes(id<MTLDevice> device, const void *data, size_t len) {
+    id<MTLBuffer> borrowed = borrow_pages(device, data, len);
+    return borrowed ?: [device newBufferWithBytes:data length:len options:MTLResourceStorageModeShared];
+}
+
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
 static id<MTLComputePipelineState> products, inverse, packedProducts, packedSums, lookupProducts, lookupSums;
 static id<MTLComputePipelineState> rawNtt;
-static void prepare(const char *source) {
+int pgl_akita_metal_fold_prepare(const char *source) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         device = MTLCreateSystemDefaultDevice();
@@ -53,23 +58,25 @@ static void prepare(const char *source) {
             [device newComputePipelineStateWithFunction:[library newFunctionWithName:@"lookup_commit_sums"]
                                                   error:&error];
     });
+    return queue && products && inverse && packedProducts && packedSums && lookupSums &&
+           lookupProducts.maxTotalThreadsPerThreadgroup >= 256 && rawNtt.threadExecutionWidth == 32 &&
+           rawNtt.maxTotalThreadsPerThreadgroup >= 128;
 }
 
-void *akita_metal_fold_key(const char *source, const int32_t *keys, size_t keyBytes) {
+void *pgl_akita_metal_fold_key(const char *source, const int32_t *keys, size_t keyBytes) {
     @autoreleasepool {
-        prepare(source);
-        if (!queue || !products || !inverse)
+        if (!pgl_akita_metal_fold_prepare(source))
             return NULL;
-        return (__bridge_retained void *)borrow_pages(device, keys, keyBytes);
+        return (__bridge_retained void *)share_bytes(device, keys, keyBytes);
     }
 }
 
-void akita_metal_fold_release(void *key) {
+void pgl_akita_metal_fold_release(void *key) {
     if (key)
         CFRelease(key);
 }
 
-int akita_metal_fold(void *rawKey, const FoldShape *shape, const int32_t *weights, const int32_t *tables,
+int pgl_akita_metal_fold(void *rawKey, const FoldShape *shape, const int32_t *weights, const int32_t *tables,
                      int32_t *out) {
     @autoreleasepool {
         id<MTLBuffer> key = (__bridge id<MTLBuffer>)rawKey;
@@ -127,7 +134,7 @@ static id<MTLDevice> packingDevice;
 static id<MTLCommandQueue> packingQueue;
 static id<MTLComputePipelineState> pack, combine, weightedRows;
 
-void *akita_metal_pack_key(const char *shader, const uint64_t *source, size_t bytes) {
+int pgl_akita_metal_pack_prepare(const char *shader) {
     @autoreleasepool {
         static dispatch_once_t once;
         dispatch_once(&once, ^{
@@ -149,13 +156,20 @@ void *akita_metal_pack_key(const char *shader, const uint64_t *source, size_t by
             if (rows)
                 weightedRows = [packingDevice newComputePipelineStateWithFunction:rows error:&error];
         });
-        if (!packingQueue || !combine || pack.threadExecutionWidth != 32 ||
-            pack.maxTotalThreadsPerThreadgroup < 128)
-            return NULL;
-        return (__bridge_retained void *)borrow_pages(packingDevice, source, bytes);
+        return packingQueue && combine && weightedRows && pack.threadExecutionWidth == 32 &&
+               pack.maxTotalThreadsPerThreadgroup >= 128;
     }
 }
-int akita_metal_pack(void *handle, const uint64_t *weights, uint32_t positions, uint32_t blocks,
+
+void *pgl_akita_metal_pack_key(const char *shader, const uint64_t *source, size_t bytes) {
+    @autoreleasepool {
+        if (!pgl_akita_metal_pack_prepare(shader))
+            return NULL;
+        return (__bridge_retained void *)share_bytes(packingDevice, source, bytes);
+    }
+}
+
+int pgl_akita_metal_pack(void *handle, const uint64_t *weights, uint32_t positions, uint32_t blocks,
                      uint64_t *output) {
     @autoreleasepool {
         id<MTLBuffer> key = (__bridge id<MTLBuffer>)handle;
@@ -202,18 +216,17 @@ typedef struct {
     int32_t primes[3][4];
 } PackedCommitShape;
 
-int akita_metal_packed_commit(const char *source, const PackedCommitShape *input, const uint8_t *digits,
+int pgl_akita_metal_packed_commit(const char *source, const PackedCommitShape *input, const uint8_t *digits,
                               const int32_t *matrix, const int32_t *tables, int32_t *out) {
     @autoreleasepool {
-        prepare(source);
-        if (!queue || !packedProducts || !packedSums)
+        if (!pgl_akita_metal_fold_prepare(source))
             return 0;
         PackedCommitShape shape = *input;
         size_t bytes = ((size_t)shape.digits * 3 + 7) / 8;
         size_t page = (size_t)getpagesize();
         shape.prefixBytes = (uint32_t)(bytes / page * page);
-        id<MTLBuffer> prefix = borrow_pages(device, digits, shape.prefixBytes);
-        id<MTLBuffer> key = borrow_pages(device, matrix, (size_t)shape.cols * 2 * 512 * 3 * 4);
+        id<MTLBuffer> prefix = share_bytes(device, digits, shape.prefixBytes);
+        id<MTLBuffer> key = share_bytes(device, matrix, (size_t)shape.cols * 2 * 512 * 3 * 4);
         if (!prefix || !key)
             return 0;
         size_t tailLen = bytes - shape.prefixBytes;
@@ -265,16 +278,15 @@ int akita_metal_packed_commit(const char *source, const PackedCommitShape *input
     }
 }
 
-int akita_metal_weighted_rows(void *handle, uint32_t cells, uint32_t rows, const uint64_t *weights,
+int pgl_akita_metal_weighted_rows(void *handle, uint32_t cells, uint32_t rows, const uint64_t *weights,
                               uint64_t *output) {
     @autoreleasepool {
-        if (!weightedRows)
-            return 0;
         id<MTLBuffer> source = (__bridge id<MTLBuffer>)handle;
         const size_t bytes = (size_t)cells * 16;
-        if (source.device != packingQueue.device || bytes > source.device.maxBufferLength)
-            return 0;
-        id<MTLBuffer> out = borrow_pages(source.device, output, bytes);
+        id<MTLBuffer> out = borrow_pages(packingDevice, output, bytes);
+        BOOL copyOutput = out == nil;
+        if (copyOutput)
+            out = [packingDevice newBufferWithLength:bytes options:MTLResourceStorageModeShared];
         if (!out)
             return 0;
         const uint32_t shape[] = {cells, rows};
@@ -292,7 +304,11 @@ int akita_metal_weighted_rows(void *handle, uint32_t cells, uint32_t rows, const
         [enc endEncoding];
         [cmd commit];
         [cmd waitUntilCompleted];
-        return cmd.status == MTLCommandBufferStatusCompleted;
+        if (cmd.status != MTLCommandBufferStatusCompleted)
+            return 0;
+        if (copyOutput)
+            memcpy(output, out.contents, bytes);
+        return 1;
     }
 }
 
@@ -300,17 +316,16 @@ typedef struct {
     uint32_t blocks, columns, tileColumns, tableLen, columnWidth, codeCount, liveCells;
     int32_t primes[2][4];
 } LookupShape;
-int akita_metal_lookup_commit(const char *source, const LookupShape *shape, const uint16_t *codes,
+int pgl_akita_metal_lookup_commit(const char *source, const LookupShape *shape, const uint16_t *codes,
                               const int16_t *lookup, size_t lookupBytes, const int32_t *spectra, size_t matrixBytes,
                               const int32_t *twiddles, const uint32_t *ranges, int32_t *out) {
     @autoreleasepool {
-        prepare(source);
-        if (!queue || !lookupProducts || !lookupSums || lookupProducts.maxTotalThreadsPerThreadgroup < 256)
+        if (!pgl_akita_metal_fold_prepare(source))
             return 0;
         size_t outputBytes = (size_t)shape->blocks * 9 * 2 * 512 * 4;
         size_t groups = (shape->columns + shape->tileColumns - 1) / shape->tileColumns;
-        id<MTLBuffer> key = borrow_pages(device, spectra, matrixBytes);
-        id<MTLBuffer> input = borrow_pages(device, codes, (size_t)shape->codeCount * 2);
+        id<MTLBuffer> key = share_bytes(device, spectra, matrixBytes);
+        id<MTLBuffer> input = share_bytes(device, codes, (size_t)shape->codeCount * 2);
         if (!input || !key)
             return 0;
         id<MTLBuffer> table = [device newBufferWithBytes:lookup
@@ -355,12 +370,10 @@ int akita_metal_lookup_commit(const char *source, const LookupShape *shape, cons
     }
 }
 
-int akita_metal_raw_ntt(const char *shader, void *rawKey, const uint64_t *source, size_t sourceBytes,
+int pgl_akita_metal_raw_ntt(const char *shader, void *rawKey, const uint64_t *source, size_t sourceBytes,
                         const FoldShape *shape, const int32_t *weights, const int32_t *tables, int32_t *out) {
     @autoreleasepool {
-        prepare(shader);
-        if (!queue || rawNtt.threadExecutionWidth != 32 || rawNtt.maxTotalThreadsPerThreadgroup < 128 ||
-            shape->begin >= shape->end ||
+        if (!pgl_akita_metal_fold_prepare(shader) || shape->begin >= shape->end ||
             shape->end > shape->blocks || !shape->rows || shape->rows % 4)
             return 0;
         const uint32_t positions = shape->rows / 4;
@@ -370,7 +383,7 @@ int akita_metal_raw_ntt(const char *shader, void *rawKey, const uint64_t *source
         if (!rings || sourceBytes % ringBytes || (rings - 1) / positions + 1 != shape->blocks)
             return 0;
         const uint32_t lastPositions = (uint32_t)((rings - 1) % positions) + 1;
-        id<MTLBuffer> key = rawKey ? (__bridge id<MTLBuffer>)rawKey : borrow_pages(device, source, sourceBytes);
+        id<MTLBuffer> key = rawKey ? (__bridge id<MTLBuffer>)rawKey : share_bytes(device, source, sourceBytes);
         if (!key || key.length < sourceBytes)
             return 0;
         id<MTLBuffer> w = [device newBufferWithBytes:weights length:shape->blocks * 128UL * 4 options:MTLResourceStorageModeShared];

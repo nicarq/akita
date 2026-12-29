@@ -1,18 +1,19 @@
 use super::*;
 use jolt_poly::UnivariatePoly;
 
-impl<E: Field + Ring + Unreduced + Fold> RelationRangeImageProver<E> {
-    fn finish_ingested_round(&mut self) {
+impl<E: Field + Ring + Unreduced + Fold + 'static> RelationRangeImageProver<E> {
+    fn finish_ingested_round(&mut self) -> Result<(), AkitaError> {
         if self.state.rounds_completed < self.state.num_vars {
             if self.state.cached_round_message.is_none() {
                 self.state.cached_round_message = Some(
                     self.state
-                        .compute_current_round_message_from_state(&mut self.phase),
+                        .compute_current_round_message_from_state(&mut self.phase)?,
                 );
             }
         } else {
             self.state.cached_round_message = None;
         }
+        Ok(())
     }
 }
 
@@ -20,7 +21,10 @@ impl<E: Field + Ring + Unreduced + Fold> RelationRoundState<E> {
     fn compute_current_round_message_from_state(
         &mut self,
         phase: &mut Phase<E>,
-    ) -> RoundMessage<E> {
+    ) -> Result<RoundMessage<E>, AkitaError>
+    where
+        E: 'static,
+    {
         enum RoundComputation<'a, E: Field> {
             Message(RoundMessage<E>, UnivariatePoly<E>),
             Terms(NormRoundTerms<'a, E>, RoundMessage<E>),
@@ -30,7 +34,7 @@ impl<E: Field + Ring + Unreduced + Fold> RelationRoundState<E> {
             Phase::CompactPrefix {
                 weights, engine, ..
             } => {
-                let (message, norm) = self.compact_prefix_round_message(engine, weights);
+                let (message, norm) = self.compact_prefix_round_message(engine, weights)?;
                 RoundComputation::Message(message, norm)
             }
             Phase::Coefficient {
@@ -95,7 +99,7 @@ impl<E: Field + Ring + Unreduced + Fold> RelationRoundState<E> {
             }
         };
         self.prev_norm_poly = Some(norm_poly);
-        message
+        Ok(message)
     }
 }
 
@@ -104,7 +108,10 @@ impl<E: Field + Ring + Unreduced> RelationRoundState<E> {
         &self,
         witness: &WitnessState<E>,
         weights: &RelationWeightFactorization<E>,
-    ) -> (RoundMessage<E>, UnivariatePoly<E>) {
+    ) -> (RoundMessage<E>, UnivariatePoly<E>)
+    where
+        E: 'static,
+    {
         let (virt_terms, rel_coeffs) = match witness {
             WitnessState::CompactPrefix(compact_witness) => {
                 if self.use_partial_lane_coefficient_round() {
@@ -145,6 +152,28 @@ impl<E: Field + Ring + Unreduced> RelationRoundState<E> {
 
     pub(super) fn materialize_compact_witness(
         compact_witness: PackedSignedDigitView<'_>,
+        r: E,
+    ) -> Vec<E>
+    where
+        E: 'static,
+    {
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon"
+        ))]
+        if let Some(folded) = compact_witness
+            .aligned_bytes(0..compact_witness.len())
+            .and_then(|bytes| crate::opaque::p64::lookup::compact(bytes, compact_witness.len(), r))
+        {
+            return folded;
+        }
+        let lut = Self::build_compact_w_fold_lut(compact_witness, r);
+        Self::fold_with_lut(compact_witness, &lut)
+    }
+
+    pub(super) fn fold_with_lut(
+        compact_witness: PackedSignedDigitView<'_>,
         fold_lut: &CompactPairFoldLut<E>,
     ) -> Vec<E> {
         cfg_into_iter!(0..compact_witness.len().div_ceil(2))
@@ -164,20 +193,27 @@ impl<E: Field + Ring + Unreduced + Fold> RelationRoundState<E> {
         witness: &mut WitnessState<E>,
         weights: &mut DenseRelationWeights<E>,
         r: E,
-    ) {
+    ) where
+        E: 'static,
+    {
         self.split_eq.bind(r);
         self.linear_terms.fold_coefficients(r);
-        match witness {
+        let mut bind_witness = || match witness {
             WitnessState::CompactPrefix(compact_witness) => {
                 let compact_view = compact_witness.view();
-                let fold_lut = Self::build_compact_w_fold_lut(compact_view, r);
-                let folded = Self::materialize_compact_witness(compact_view, &fold_lut);
+                let folded = Self::materialize_compact_witness(compact_view, r);
                 *witness = WitnessState::FoldedSuffix(folded);
             }
             WitnessState::FoldedSuffix(folded_witness) => {
-                fold_evals_in_place(folded_witness, r);
+                super::super::bind::dense(folded_witness, r);
             }
+        };
+        #[cfg(feature = "parallel")]
+        if weights.evaluations().len() >= 32768 {
+            rayon::join(bind_witness, || weights.bind(r));
+            return;
         }
+        bind_witness();
         weights.bind(r);
     }
 
@@ -190,13 +226,14 @@ impl<E: Field + Ring + Unreduced + Fold> RelationRoundState<E> {
         weights: &mut RelationWeightFactorization<E>,
         relation_moments: &mut Option<CoefficientRelationMoments<E>>,
         r: E,
-    ) {
+    ) where
+        E: 'static,
+    {
         self.split_eq.bind(r);
         self.linear_terms.fold_coefficients(r);
         if let Some(moments) = relation_moments.as_mut() {
             moments.bind(r);
         }
-        let coeff_count = weights.common_alpha_factor().len();
         let partial_lanes = self.use_partial_lane_coefficient_round();
         let fuse_next_round = partial_lanes && self.rounds_completed + 1 < self.coefficient_bits();
         let mut next_alpha_factor = weights.common_alpha_factor().to_vec();
@@ -204,16 +241,13 @@ impl<E: Field + Ring + Unreduced + Fold> RelationRoundState<E> {
         let folded_witness = match &mut *witness {
             WitnessState::CompactPrefix(compact_witness) => {
                 let compact_view = compact_witness.view();
-                let fold_lut = Self::build_compact_w_fold_lut(compact_view, r);
-                Self::materialize_compact_witness(compact_view, &fold_lut)
+                Self::materialize_compact_witness(compact_view, r)
             }
             WitnessState::FoldedSuffix(folded_witness) if fuse_next_round => {
                 if let Some(moments) = relation_moments.as_ref() {
                     let (next_folded_witness, virt_terms) = self
                         .fuse_folded_coefficients_and_compute_next_round_norm_terms(
                             folded_witness,
-                            weights,
-                            &next_alpha_factor,
                             r,
                         );
                     let rel_coeffs =
@@ -236,11 +270,8 @@ impl<E: Field + Ring + Unreduced + Fold> RelationRoundState<E> {
                     next_folded_witness
                 }
             }
-            WitnessState::FoldedSuffix(folded_witness) if partial_lanes => {
-                Self::fold_folded_coefficients(folded_witness, self.live_lane_count, coeff_count, r)
-            }
             WitnessState::FoldedSuffix(folded_witness) => {
-                fold_evals_in_place(folded_witness, r);
+                super::super::bind::dense(folded_witness, r);
                 *weights.common_alpha_factor_mut() = next_alpha_factor;
                 return;
             }
@@ -250,25 +281,22 @@ impl<E: Field + Ring + Unreduced + Fold> RelationRoundState<E> {
     }
 }
 
-impl<E: Field + Ring + Unreduced + Fold> SumcheckInstanceProver<E> for RelationRangeImageProver<E> {
-    fn num_rounds(&self) -> usize {
-        self.state.num_vars
-    }
-
-    fn degree_bound(&self) -> usize {
-        3
-    }
-
-    fn input_claim(&self) -> E {
-        self.state.input_claim
-    }
-
-    fn compute_round_univariate(&mut self, _round: usize, previous_claim: E) -> UnivariatePoly<E> {
+impl<E: Field + Ring + Unreduced + Fold + 'static> RelationRangeImageProver<E> {
+    /// The message of the current round.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AkitaError::Device`] if a GPU kernel does not finish. The
+    /// prover cannot continue after an error.
+    pub(crate) fn round_polynomial(
+        &mut self,
+        previous_claim: E,
+    ) -> Result<UnivariatePoly<E>, AkitaError> {
         let mut message = if let Some(message) = self.state.cached_round_message.take() {
             message
         } else {
             self.state
-                .compute_current_round_message_from_state(&mut self.phase)
+                .compute_current_round_message_from_state(&mut self.phase)?
         };
         if let Some(additional) = self.additional_round_message() {
             message.add_assign(additional);
@@ -282,10 +310,15 @@ impl<E: Field + Ring + Unreduced + Fold> SumcheckInstanceProver<E> for RelationR
                 "dense round constant disagrees with its folded oracle"
             );
         }
-        polynomial
+        Ok(polynomial)
     }
 
-    fn ingest_challenge(&mut self, _round: usize, r: E) {
+    /// Bind the current round's challenge. The errors are those of
+    /// [`Self::round_polynomial`].
+    pub(crate) fn bind_challenge(&mut self, r: E) -> Result<(), AkitaError>
+    where
+        E: 'static,
+    {
         let _span = tracing::info_span!("RelationRangeImageProver::fold_round").entered();
         if let Some(additional) = &mut self.state.additional_relation_terms {
             additional.bind(r);
@@ -322,9 +355,35 @@ impl<E: Field + Ring + Unreduced + Fold> SumcheckInstanceProver<E> for RelationR
             }
         };
         self.state.rounds_completed += 1;
-        self.state.advance_phase(&mut self.phase);
+        self.state.advance_phase(&mut self.phase)?;
         drop(_span);
-        self.finish_ingested_round();
+        self.finish_ingested_round()
+    }
+}
+
+/// The interface of a prover without GPU kernels, whose rounds cannot fail.
+impl<E: Field + Ring + Unreduced + Fold + 'static> SumcheckInstanceProver<E>
+    for RelationRangeImageProver<E>
+{
+    fn num_rounds(&self) -> usize {
+        self.state.num_vars
+    }
+
+    fn degree_bound(&self) -> usize {
+        3
+    }
+
+    fn input_claim(&self) -> E {
+        self.state.input_claim
+    }
+
+    fn compute_round_univariate(&mut self, _round: usize, previous_claim: E) -> UnivariatePoly<E> {
+        self.round_polynomial(previous_claim)
+            .expect("CPU rounds cannot fail")
+    }
+
+    fn ingest_challenge(&mut self, _round: usize, r: E) {
+        self.bind_challenge(r).expect("CPU rounds cannot fail");
     }
 }
 

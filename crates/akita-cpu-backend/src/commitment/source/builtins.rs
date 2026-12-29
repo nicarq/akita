@@ -10,6 +10,14 @@ impl<F: Field> DenseCoefficientSource<F> for crate::DensePoly<F> {
     fn nonzero_coefficient_len(&self) -> usize {
         self.nonzero_coeff_len()
     }
+
+    #[cfg(akita_cuda)]
+    fn gpu_cells(&self) -> Result<Option<crate::sources::dense::GpuCells<'_>>, AkitaError>
+    where
+        F: CanonicalEncoding,
+    {
+        crate::DensePoly::gpu_cells(self)
+    }
 }
 
 impl<F: Field> CommitmentSource<F> for crate::DensePoly<F> {

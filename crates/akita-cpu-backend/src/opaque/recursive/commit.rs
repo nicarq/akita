@@ -83,6 +83,25 @@ impl CpuWitnessHandle {
         F: Field,
         E: ExtField<F>,
     {
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon"
+        ))]
+        if D == 64 && E::DEGREE == 2 {
+            if let Some(packed) =
+                crate::opaque::p64::tensor::lift(self.logical.packed_digits().view())?
+            {
+                self.committed = Some(
+                    crate::opaque::RecursiveWitnessFlat::from_tensor_packed_i8_digits(
+                        packed,
+                        self.logical.live_coeff_len(),
+                    )?
+                    .align_for_commitment_ring_dim(D)?,
+                );
+                return Ok(());
+            }
+        }
         self.committed = Some(crate::opaque::tensor_pack_recursive_witness::<F, E, D>(
             &self.logical,
         )?);

@@ -290,35 +290,4 @@ impl<E: Field + Ring + Unreduced> RelationRoundState<E> {
         );
         (virt_coeffs.totals(), rel_coeffs)
     }
-
-    pub(super) fn fold_folded_coefficients(
-        folded_witness: &[E],
-        live_lane_count: usize,
-        coeff_count: usize,
-        r: E,
-    ) -> Vec<E> {
-        debug_assert!(coeff_count.is_power_of_two());
-        debug_assert!(coeff_count >= 2);
-        let next_coeff_count = coeff_count >> 1;
-        let mut out = vec![E::zero(); live_lane_count * next_coeff_count];
-        let fold_lane = |(lane, lane_out): (usize, &mut [E])| {
-            let lane_start = lane * coeff_count;
-            let lane_values = &folded_witness[lane_start..lane_start + coeff_count];
-            for (coefficient_pair, dst) in lane_out.iter_mut().enumerate() {
-                let left = 2 * coefficient_pair;
-                let w0 = lane_values[left];
-                let w1 = lane_values[left + 1];
-                *dst = w0 + r * (w1 - w0);
-            }
-        };
-        par_fold_by_grain(
-            cfg_chunks_mut!(out, next_coeff_count).enumerate(),
-            next_coeff_count,
-            || (),
-            |(), item| fold_lane(item),
-            |(), ()| (),
-        );
-
-        out
-    }
 }

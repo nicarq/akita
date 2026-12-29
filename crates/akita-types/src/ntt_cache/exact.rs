@@ -110,7 +110,7 @@ pub(super) fn prover_exact_cache_plan<F: Field + CanonicalEncoding, const D: usi
     let rows = entries / width;
     let base = base_exact_cache_plan::<F, D>(selected, width, rhs_abs_bound)?;
     let limbs = if entries.is_multiple_of(width) {
-        LimbCandidate::fitting::<F, D>(width, rhs_abs_bound)?
+        LimbCandidate::fitting::<F, D>(width, rhs_abs_bound, ifma52_cache_enabled::<D>())?
     } else {
         None
     };
@@ -120,6 +120,33 @@ pub(super) fn prover_exact_cache_plan<F: Field + CanonicalEncoding, const D: usi
         (Some(base), None) => Ok(base),
         (None, None) => Err(exact_capacity_error::<D>(width, rhs_abs_bound)),
     }
+}
+
+/// Prepare an exact matrix as two-prime i32 limb rows on every host.
+///
+/// [`prepare_ntt_cache`](super::prepare_ntt_cache) chooses the layout that this
+/// host's CPU multiplies fastest. A GPU kernel reads this one. The entries are
+/// whole rows of `width` rings. Returns `None` if no limb split fits the primes.
+pub fn prepare_i32_limb_cache<F: Field + CanonicalEncoding, const D: usize>(
+    matrix: RingMatrixView<'_, F, D>,
+    width: usize,
+    rhs_abs_bound: u64,
+) -> Result<Option<PreparedNttCache<D>>, AkitaError> {
+    super::validate_cache_mode(NttCacheMode::ExactNegacyclic {
+        width,
+        rhs_abs_bound,
+    })?;
+    if !matrix.as_slice().len().is_multiple_of(width) {
+        return Err(AkitaError::InvalidSetup(
+            "limb-split exact cache needs whole matrix rows".into(),
+        ));
+    }
+    LimbCandidate::fitting::<F, D>(width, rhs_abs_bound, false)?
+        .map(|limbs| {
+            let plan = ExactCachePlan::Limbs(limbs.plan::<F, D>(width)?);
+            prepare_exact_ntt_cache(matrix, None, plan)
+        })
+        .transpose()
 }
 
 /// Plan the field-sized exact signed-i16 representation, or `None` when the

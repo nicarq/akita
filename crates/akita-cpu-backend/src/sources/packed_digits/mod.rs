@@ -1,13 +1,17 @@
 //! Exact packed storage for bounded signed prover digits.
 
-mod quad_pairs;
 mod scalar;
-pub(crate) use quad_pairs::PackedQuadPairs;
 
 #[cfg(target_arch = "aarch64")]
 mod aarch64;
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 mod centered_aarch64;
+#[cfg(all(
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_feature = "neon"
+))]
+mod encode_aarch64;
 #[cfg(target_arch = "x86_64")]
 mod x86_64;
 
@@ -367,7 +371,7 @@ impl PackedSignedDigitWriter {
         levels: usize,
         basis: u32,
     ) -> Result<bool, AkitaError> {
-        if !matches!(self.bit_width, 3 | 4)
+        if !matches!(self.bit_width, 3..=6)
             || basis != u32::from(self.bit_width)
             || D == 0
             || !D.is_multiple_of(DIGITS_PER_BLOCK)
@@ -678,7 +682,7 @@ impl<'a> PackedSignedDigitView<'a> {
         }
     }
 
-    #[cfg(akita_fold_metal)]
+    #[cfg(akita_gpu)]
     pub(crate) fn three_bit_payload(self) -> Option<(usize, &'a [u8])> {
         let stored = self.stored_len.saturating_sub(self.start).min(self.len);
         if self.bit_width != 3 {
@@ -962,9 +966,26 @@ fn encode_digits(digits: &[i8], bit_width: u8, output: &mut [u8]) -> SignedDigit
     debug_assert_eq!(output.len(), encoded_byte_len(digits.len(), bit_width));
     let block_bytes = usize::from(bit_width) * 8;
     let encode = |output: &mut [u8], digits: &[i8]| {
-        output
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon"
+        ))]
+        let full = encode_aarch64::blocks(digits, bit_width, output);
+        #[cfg(target_arch = "x86_64")]
+        let full = x86_64::encode_blocks(digits, bit_width, output);
+        #[cfg(not(any(
+            target_arch = "x86_64",
+            all(
+                target_arch = "aarch64",
+                target_endian = "little",
+                target_feature = "neon"
+            )
+        )))]
+        let full = 0;
+        output[full * block_bytes..]
             .chunks_mut(block_bytes)
-            .zip(digits.chunks(DIGITS_PER_BLOCK))
+            .zip(digits[full * DIGITS_PER_BLOCK..].chunks(DIGITS_PER_BLOCK))
             .for_each(|(encoded, source)| scalar::encode_block(source, bit_width, encoded));
         signed_digit_bounds(digits.iter().copied())
     };

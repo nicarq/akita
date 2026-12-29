@@ -1,6 +1,5 @@
-use super::{lookup_pairs, lookup_pairs_by, PackedQuadPairs};
 use crate::sources::packed_digits::PackedSignedDigits;
-use jolt_field::{Ext2, ExtField, Prime64Offset59, Ring, Zero};
+use jolt_field::{Ext2, ExtField, Prime64Offset59, Ring};
 
 type F = Prime64Offset59;
 pub(super) type E = Ext2<F>;
@@ -19,32 +18,6 @@ pub(super) fn inputs<const G: usize>(pairs: usize) -> (Vec<E>, Vec<E>, Vec<E>) {
         .collect();
     (table, low, high)
 }
-fn check<const G: usize, const SKIP: bool>(witness: &PackedSignedDigits, classes: &[u16]) {
-    let raw = PackedQuadPairs::new(witness.view()).unwrap();
-    let pairs = classes.len() / (2 * G);
-    let (table, low, high) = inputs::<G>(pairs);
-    let mut a = vec![E::zero(); 2 * pairs];
-    let mut b = a.clone();
-    let want =
-        lookup_pairs::<E, G, SKIP>(&table, 4096, classes, &low, &high, 0..pairs, Some(&mut a));
-    let fold = |entry: usize| {
-        (0..G)
-            .map(|j| table[j * 4096 + usize::from(raw.at(entry * G + j))])
-            .sum()
-    };
-    let got = lookup_pairs_by::<E, G, SKIP>(
-        4096,
-        fold,
-        |s, e| raw.uniform::<G>(s, e),
-        &low,
-        &high,
-        0..pairs,
-        Some(&mut b),
-    );
-    assert_eq!(got, want);
-    assert_eq!(b, a);
-}
-
 pub(super) fn witness_classes() -> (PackedSignedDigits, Vec<u16>) {
     let digits: Vec<i8> = (0..410 * 128)
         .map(|i| {
@@ -64,15 +37,4 @@ pub(super) fn witness_classes() -> (PackedSignedDigits, Vec<u16>) {
         })
         .collect();
     (PackedSignedDigits::from_i8_digits_auto(digits), classes)
-}
-
-#[test]
-fn packed_cpu_fallback_matches_expanded_lookup_and_materialization() {
-    let (witness, classes) = witness_classes();
-    check::<2, true>(&witness, &classes);
-    check::<2, false>(&witness, &classes);
-    check::<4, true>(&witness, &classes);
-    check::<4, false>(&witness, &classes);
-    check::<8, true>(&witness, &classes);
-    check::<8, false>(&witness, &classes);
 }

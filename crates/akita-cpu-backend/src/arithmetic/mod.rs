@@ -20,16 +20,18 @@ mod exact_i16;
 mod exact_i16_tests;
 pub(crate) mod extension_opening_reduction;
 pub(crate) mod field_reduction;
+#[cfg(akita_cuda)]
+mod gpu_commit;
+#[cfg(akita_gpu)]
+mod gpu_lookup;
+#[cfg(akita_gpu)]
+pub(crate) mod gpu_packed;
+#[cfg(all(akita_gpu, test))]
+#[path = "../../tests/unit/gpu_recursive_commit.rs"]
+mod gpu_packed_tests;
 #[cfg(test)]
 mod kernel_tests;
 mod matrix_columns;
-#[cfg(akita_fold_metal)]
-mod metal_lookup;
-#[cfg(akita_fold_metal)]
-pub(crate) mod metal_packed;
-#[cfg(all(akita_fold_metal, test))]
-#[path = "../../tests/unit/metal_recursive_commit.rs"]
-mod metal_packed_tests;
 mod prepared;
 #[cfg(test)]
 mod prepared_tests;

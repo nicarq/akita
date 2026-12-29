@@ -2,6 +2,39 @@ use super::*;
 use crate::opaque::sumcheck::{single_row_tile_pairs, sum_partials};
 use jolt_poly::OmittedConstantPoly;
 
+type WeightedTerms<E> = fn(&[[E; 2]], &[E]) -> [E; 4];
+
+#[derive(Clone, Copy)]
+pub(super) struct LiveKernels<E> {
+    pub(super) fold: fn(&[E], &mut [E], &E) -> bool,
+    terms: Option<WeightedTerms<E>>,
+}
+
+impl<E: Field + 'static> LiveKernels<E> {
+    pub(super) fn new(poly: RangePoly) -> Option<Self> {
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon"
+        ))]
+        if poly == RangePoly::Quartic && crate::opaque::p64::weighted::supports::<E>() {
+            return Some(Self {
+                fold: crate::opaque::sumcheck::bind::fold_tile,
+                terms: Some(crate::opaque::p64::weighted::terms::<E, true>),
+            });
+        }
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx512ifma") {
+            return Some(Self {
+                fold: crate::opaque::sumcheck::bind::fold_tile,
+                terms: None,
+            });
+        }
+        let _ = poly;
+        None
+    }
+}
+
 #[derive(Clone, Copy)]
 struct ZeroPages<'a> {
     masks: &'a [u8],
@@ -136,71 +169,77 @@ impl<E: Field + Ring + Unreduced> LowBasisRangeCheckProver<E> {
         sum_partials(E::Product::zero(), tile_accumulators)
     }
 
-    /// Fold the current flat live-prefix table into a table of `next_live`
-    /// entries and compute the next round from it in the same pass.
-    ///
-    /// `folds_for_tile` receives a tile's range of folded entries and returns
-    /// the function computing each of them.
     #[tracing::instrument(
         skip_all,
         name = "LowBasisRangeCheckProver::fuse_live_prefix_and_compute_round"
     )]
-    pub(super) fn fuse_live_prefix_and_compute_round<F: FnMut(usize) -> E>(
+    pub(super) fn fuse_live_prefix_and_compute_round(
         &self,
         next_live: usize,
-        folds_for_tile: impl Fn(Range<usize>) -> F + Sync,
+        fill: impl Fn(usize, &mut [E]) + Sync,
     ) -> (Vec<E>, OmittedConstantPoly<E>) {
         debug_assert!(self.rounds_completed + 1 < self.num_vars);
         let live_pairs = next_live.div_ceil(2);
         let (e_first, e_second) = self.split_eq.remaining_eq_tables();
         let block_size = e_first.len().min(live_pairs);
         let tile_pairs = single_row_tile_pairs(block_size);
-        let precomputation = &self.range_poly;
-        let num_coeffs_q = precomputation.num_coefficients();
+        let num_coeffs_q = self.range_poly.num_coefficients();
+        let pages = self.zero_pages_at(self.rounds_completed + 1);
         let mut out = vec![E::zero(); next_live];
         let tile_accumulators: Vec<_> = cfg_chunks_mut!(out, 2 * tile_pairs)
             .enumerate()
             .map(|(tile, tile_out)| {
-                let tile_start = tile * tile_pairs;
-                let tile_end = tile_start + tile_out.len().div_ceil(2);
-                let entry_start = 2 * tile_start;
-                let pages = self.zero_pages_at(self.rounds_completed + 1);
+                let start = tile * tile_pairs;
+                let end = start + tile_out.len().div_ceil(2);
+                let mut sums = [E::Product::zero(); MAX_DIRECT_RANGE_COEFFICIENTS];
                 if pages.is_some_and(|p| {
-                    let mut i = tile_start;
-                    while i < tile_end && p.is_zero(i) {
+                    let mut i = start;
+                    while i < end && p.is_zero(i) {
                         i += p.remaining_in_page(i);
                     }
-                    i >= tile_end
+                    i >= end
                 }) {
-                    return [E::Product::zero(); MAX_DIRECT_RANGE_COEFFICIENTS];
+                    return sums;
                 }
-                let mut fold = folds_for_tile(entry_start..entry_start + tile_out.len());
+                fill(2 * start, tile_out);
+                if let Some(terms) = self.live_kernels.and_then(|k| k.terms).filter(|_| {
+                    (16..=4096).contains(&block_size) && tile_out.len().is_multiple_of(2)
+                }) {
+                    for (i, pairs) in tile_out.as_chunks::<2>().0.chunks(block_size).enumerate() {
+                        let first = start + i * block_size;
+                        if pages.is_some_and(|p| {
+                            p.remaining_in_page(first) >= pairs.len() && p.is_zero(first)
+                        }) {
+                            continue;
+                        }
+                        let inner = terms(pairs, &e_first[..pairs.len()]);
+                        let outer = e_second[first / e_first.len()];
+                        for (sum, term) in sums.iter_mut().zip(inner) {
+                            *sum += outer.mul_unreduced(term);
+                        }
+                    }
+                    return sums;
+                }
                 accumulate_live_prefix_tile(
                     num_coeffs_q,
                     e_first,
                     e_second,
                     block_size,
-                    tile_start..tile_end,
+                    start..end,
                     pages,
                     |pair, weight, sums| {
-                        let local_left = 2 * (pair - tile_start);
-                        let left = fold(entry_start + local_left);
-                        tile_out[local_left] = left;
-                        let right = if local_left + 1 < tile_out.len() {
-                            let right = fold(entry_start + local_left + 1);
-                            tile_out[local_left + 1] = right;
-                            right
-                        } else {
-                            E::zero()
-                        };
-                        precomputation.accumulate_entry_terms(sums, left, right - left, weight);
+                        let local = 2 * (pair - start);
+                        let left = tile_out[local];
+                        let right = tile_out.get(local + 1).copied().unwrap_or_else(E::zero);
+                        self.range_poly
+                            .accumulate_entry_terms(sums, left, right - left, weight);
                     },
                 )
             })
             .collect();
         (
             out,
-            precomputation.round_poly_from_sums(
+            self.range_poly.round_poly_from_sums(
                 &sum_partials(E::Product::zero(), tile_accumulators),
                 LinearSum::Taylor,
             ),

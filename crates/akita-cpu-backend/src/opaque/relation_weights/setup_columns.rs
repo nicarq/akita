@@ -25,13 +25,13 @@ impl<F: Field> SetupRows<'_, F> {
     }
 }
 
-pub(super) fn contract_setup_columns<F, E>(
+pub(super) fn contract_setup_columns<F, E, C: AsRef<[E]>>(
     family: &SetupRows<'_, F>,
     columns: Range<usize>,
     row_weights: &[(usize, Vec<E>)],
     batch_count: usize,
     value_width: usize,
-    contract: impl Fn(&[F]) -> Result<Vec<E>, AkitaError> + Sync,
+    contract: impl Fn(&[F]) -> Result<C, AkitaError> + Sync,
 ) -> Result<SetupColumnValues<E>, AkitaError>
 where
     F: Field,
@@ -55,7 +55,10 @@ where
             AkitaError::Internal("contracted setup column batch size overflow".into())
         })?;
     let mut values = vec![E::zero(); output_len];
-    cfg_chunks_mut!(&mut values, batch_count * value_width)
+    let chunks = cfg_chunks_mut!(&mut values, batch_count * value_width);
+    #[cfg(feature = "parallel")]
+    let chunks = chunks.with_min_len(8);
+    chunks
         .enumerate()
         .try_for_each(|(column_offset, output)| -> Result<(), AkitaError> {
             let column = columns.start.checked_add(column_offset).ok_or_else(|| {
@@ -63,6 +66,7 @@ where
             })?;
             for (row, weights) in row_weights {
                 let contracted = contract(family.ring_slice(*row, column)?)?;
+                let contracted = contracted.as_ref();
                 if contracted.len() != value_width {
                     return Err(AkitaError::Internal(
                         "setup column contraction width mismatch".into(),
@@ -79,7 +83,7 @@ where
                                 "setup contraction batch has no output destination".into(),
                             )
                         })?;
-                    for (accumulator, &value) in destination.iter_mut().zip(&contracted) {
+                    for (accumulator, &value) in destination.iter_mut().zip(contracted) {
                         *accumulator += weight * value;
                     }
                 }
@@ -161,7 +165,7 @@ pub(super) fn contract_setup_residue_columns<F, E>(
 ) -> Result<SetupColumnValues<E>, AkitaError>
 where
     F: Field,
-    E: ExtField<F> + MulBaseUnreduced<F>,
+    E: ExtField<F> + MulBaseUnreduced<F> + 'static,
 {
     if E::SUM_IS_EXACT {
         contract_setup_residue_columns_with::<F, E, DelayedBaseProductSum<E>>(
@@ -191,7 +195,7 @@ fn contract_setup_residue_columns_with<F, E, A>(
 ) -> Result<SetupColumnValues<E>, AkitaError>
 where
     F: Field,
-    E: ExtField<F> + MulBaseUnreduced<F>,
+    E: ExtField<F> + MulBaseUnreduced<F> + 'static,
     A: BaseProductSum<F, E>,
 {
     if batch_count == 0
@@ -212,7 +216,10 @@ where
         .checked_mul(column_width)
         .ok_or_else(|| AkitaError::Internal("setup residue-column batch size overflow".into()))?;
     let mut values = vec![E::zero(); output_len];
-    cfg_chunks_mut!(&mut values, column_width)
+    let chunks = cfg_chunks_mut!(&mut values, column_width);
+    #[cfg(feature = "parallel")]
+    let chunks = chunks.with_min_len(8);
+    chunks
         .enumerate()
         .try_for_each(|(column_offset, output)| -> Result<(), AkitaError> {
             let column = columns.start.checked_add(column_offset).ok_or_else(|| {
@@ -245,6 +252,14 @@ where
                 .chunks_exact(family.ring_d)
                 .zip(output.chunks_exact_mut(family.ring_d))
             {
+                #[cfg(all(
+                    target_arch = "aarch64",
+                    target_endian = "little",
+                    target_feature = "neon"
+                ))]
+                if crate::opaque::p64::residue::shifts(point.powers(), coefficients, destination) {
+                    continue;
+                }
                 point.field_kernel_into(coefficients, destination)?;
             }
             Ok(())

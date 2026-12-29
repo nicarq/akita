@@ -192,7 +192,10 @@ impl<E: Field + Ring + Unreduced> RelationRoundState<E> {
         folded_witness: &[E],
         live_pairs: usize,
         relation_pair: impl Fn(usize) -> (E, E) + Sync,
-    ) -> (NormRoundTerms<'_, E>, RoundMessage<E>) {
+    ) -> (NormRoundTerms<'_, E>, RoundMessage<E>)
+    where
+        E: 'static,
+    {
         let recovery = self.split_eq.prepare_linear_q_recovery();
         let (norm, relation) = if recovery.is_some() {
             self.compute_folded_dense_round_terms_with_skip_linear::<true>(
@@ -215,7 +218,10 @@ impl<E: Field + Ring + Unreduced> RelationRoundState<E> {
         folded_witness: &[E],
         live_pairs: usize,
         relation_pair: impl Fn(usize) -> (E, E) + Sync,
-    ) -> ([E; 3], RoundMessage<E>) {
+    ) -> ([E; 3], RoundMessage<E>)
+    where
+        E: 'static,
+    {
         let (e_first, e_second) = self.split_eq.remaining_eq_tables();
         let num_first = e_first.len();
         let num_second = e_second.len();
@@ -225,32 +231,53 @@ impl<E: Field + Ring + Unreduced> RelationRoundState<E> {
         let identity = || (FieldNorm::<E, SKIP_LINEAR>::zero(), RoundMessage::zero());
         let fold = |(mut virt, mut rel): (FieldNorm<E, SKIP_LINEAR>, RoundMessage<E>),
                     j_high: usize| {
-            let mut inner_virt = ProductNorm::<E, SKIP_LINEAR>::zero();
             let mut inner_rel = RelationPairAccumulator::<E>::zero();
             let base = j_high * num_first;
-
-            for (j_low, &e_in) in e_first.iter().enumerate() {
-                let j = base + j_low;
-                if j >= live_pairs {
-                    break;
+            let count = (live_pairs - base).min(num_first);
+            let coeffs = self.linear_terms.coeff_count;
+            let block = folded_witness
+                .get(2 * base..2 * (base + count))
+                .and_then(|values| {
+                    ProductNorm::<E, SKIP_LINEAR>::block(
+                        values.as_chunks::<2>().0,
+                        &e_first[..count],
+                    )
+                });
+            let norm = if let Some(norm) = block.filter(|_| coeffs >= 2 && coeffs.is_multiple_of(2))
+            {
+                let mut j = 2 * base;
+                while j < 2 * (base + count) {
+                    let lane = self.linear_terms.resolve_lane(j / coeffs);
+                    let offset = j % coeffs;
+                    let end = (coeffs - offset).min(2 * (base + count) - j);
+                    for local in (0..end).step_by(2) {
+                        let w0 = folded_witness[j + local];
+                        let w1 = folded_witness[j + local + 1];
+                        let (p0, p1) = relation_pair(j + local);
+                        let (t0, t1) = lane.pair(offset + local);
+                        inner_rel.add_pair(w1, w1 - w0, p0 + t0, p1 + t1);
+                    }
+                    j += end;
                 }
-                let w0 = folded_witness.get(2 * j).copied().unwrap_or_else(E::zero);
-                let w1 = folded_witness
-                    .get(2 * j + 1)
-                    .copied()
-                    .unwrap_or_else(E::zero);
-                let dw = w1 - w0;
-
-                inner_virt.add(w0, dw, e_in);
-
-                let (p0, p1) = relation_pair(2 * j);
-                let (t0, t1) = self.linear_terms.pair_from_flat_index(2 * j);
-                let q0 = p0 + t0;
-                let q1 = p1 + t1;
-                inner_rel.add_pair(w1, dw, q0, q1);
-            }
-
-            virt.scaled_add(e_second[j_high], inner_virt.reduce());
+                norm
+            } else {
+                let mut inner_virt = ProductNorm::<E, SKIP_LINEAR>::zero();
+                for (j_low, &e_in) in e_first[..count].iter().enumerate() {
+                    let left = 2 * (base + j_low);
+                    let w0 = folded_witness[left];
+                    let w1 = folded_witness
+                        .get(left + 1)
+                        .copied()
+                        .unwrap_or_else(E::zero);
+                    let dw = w1 - w0;
+                    inner_virt.add(w0, dw, e_in);
+                    let (p0, p1) = relation_pair(left);
+                    let (t0, t1) = self.linear_terms.pair_from_flat_index(left);
+                    inner_rel.add_pair(w1, dw, p0 + t0, p1 + t1);
+                }
+                inner_virt.reduce()
+            };
+            virt.scaled_add(e_second[j_high], norm);
             rel.add_assign(inner_rel.finish());
 
             (virt, rel)
@@ -273,7 +300,10 @@ impl<E: Field + Ring + Unreduced> RelationRoundState<E> {
         &self,
         folded_witness: &[E],
         weights: &RelationWeightFactorization<E>,
-    ) -> (NormRoundTerms<'_, E>, RoundMessage<E>) {
+    ) -> (NormRoundTerms<'_, E>, RoundMessage<E>)
+    where
+        E: 'static,
+    {
         let relation_pair = self.factored_relation_pair(weights);
         self.compute_folded_dense_round_terms_with(
             folded_witness,
@@ -286,7 +316,10 @@ impl<E: Field + Ring + Unreduced> RelationRoundState<E> {
         &self,
         folded_witness: &[E],
         dense: &[E],
-    ) -> (NormRoundTerms<'_, E>, RoundMessage<E>) {
+    ) -> (NormRoundTerms<'_, E>, RoundMessage<E>)
+    where
+        E: 'static,
+    {
         self.compute_folded_dense_round_terms_with(
             folded_witness,
             folded_witness.len().div_ceil(2),

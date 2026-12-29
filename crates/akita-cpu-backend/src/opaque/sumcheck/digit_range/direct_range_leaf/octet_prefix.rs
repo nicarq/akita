@@ -55,7 +55,11 @@ fn histogram_task_plan<E>(tiles: usize, num_classes: usize, workers: usize) -> H
     let table_bytes = histogram_table_bytes::<E>(num_classes);
     let max_tables = (HISTOGRAM_BUFFER_BUDGET_BYTES / table_bytes).max(1);
     let requested_tasks = workers.saturating_mul(HISTOGRAM_TASKS_PER_THREAD).max(1);
-    let task_count = tiles.min(requested_tasks).min(max_tables);
+    let tiles_per_table = (num_classes / (4 * HISTOGRAM_TILE_PAIRS)).max(1);
+    let task_count = tiles
+        .div_ceil(tiles_per_table)
+        .min(requested_tasks)
+        .min(max_tables);
     HistogramTaskPlan { task_count }
 }
 
@@ -317,7 +321,7 @@ fn accumulate_joint_tile<E: Field>(
 ///
 /// A class table is megabytes wide, so each of a few tasks fills one table
 /// over a contiguous run of tiles, and the tables are then summed per class.
-fn octet_pair_class_weights<E: Field>(
+fn octet_pair_class_weights<E: Field + 'static>(
     reader: &OctetClassReader<'_>,
     live_pairs: usize,
     e_first: &[E],
@@ -393,10 +397,18 @@ fn octet_pair_class_weights<E: Field>(
         .for_each(|(chunk, totals)| {
             let first = chunk * HISTOGRAM_MERGE_CLASSES;
             for (table, _) in rest.iter() {
-                for (total, weight) in totals.iter_mut().zip(&table[first..]) {
-                    total[0] += weight[0];
-                    total[1] += weight[1];
-                }
+                let source = table[first..first + totals.len()].as_flattened();
+                let destination = totals.as_flattened_mut();
+                #[cfg(all(
+                    target_arch = "aarch64",
+                    target_endian = "little",
+                    target_feature = "neon"
+                ))]
+                let (destination, source) = {
+                    let done = crate::opaque::p64::accumulate(destination, source, 1);
+                    (&mut destination[done..], &source[done..])
+                };
+                add_assign_all(destination, source);
             }
         });
     let (totals, mut initial) = tables.remove(0);
@@ -504,7 +516,7 @@ fn octet_range_difference<E: Field + Ring + Unreduced>(
     )
 }
 
-impl<E: Field + Ring + Unreduced> OctetPrefix<E> {
+impl<E: Field + Ring + Unreduced + 'static> OctetPrefix<E> {
     /// Build the initial histograms at the fallible prover boundary.
     #[tracing::instrument(
         skip_all,
@@ -529,10 +541,19 @@ impl<E: Field + Ring + Unreduced> OctetPrefix<E> {
             e_second,
         );
         let tau3 = tau[3];
-        let octet_class_weights: Vec<E> = octet_pair_class_weights
-            .iter()
-            .map(|&[even, odd]| even + tau3 * (odd - even))
-            .collect();
+        let mut octet_class_weights = vec![E::zero(); octet_pair_class_weights.len()];
+        if !crate::opaque::sumcheck::bind::fold_tile(
+            octet_pair_class_weights.as_flattened(),
+            &mut octet_class_weights,
+            &tau3,
+        ) {
+            for (weight, &[even, odd]) in octet_class_weights
+                .iter_mut()
+                .zip(&octet_pair_class_weights)
+            {
+                *weight = even + tau3 * (odd - even);
+            }
+        }
         let quad_class_weights = quad_class_weights(&octet_class_weights, class_bits, tau[2]);
         let cache =
             build_stage1_prefix_cache(&quad_class_weights, tau, RangePrefixBasis::new(poly)?)
@@ -668,7 +689,7 @@ impl<E: Field + Ring + Unreduced> LowBasisRangeCheckProver<E> {
         &mut self,
         prefix: OctetPrefix<E>,
         r: E,
-    ) -> LowBasisRangeImageStorage<E>
+    ) -> Result<LowBasisRangeImageStorage<E>, AkitaError>
     where
         E: Fold,
     {
@@ -697,13 +718,10 @@ impl<E: Field + Ring + Unreduced> LowBasisRangeCheckProver<E> {
                 quad_values,
                 weights,
             } => {
-                #[cfg(akita_fold_metal)]
-                if self.metal_kernels {
-                    if let Some(device) =
-                        metal::MetalQuartic::start(&source, &quad_values, r, &self.split_eq)
-                    {
-                        return LowBasisRangeImageStorage::Metal(device);
-                    }
+                #[cfg(akita_gpu)]
+                if self.gpu_kernels && gpu::GpuQuartic::serves(&source, &quad_values) {
+                    return gpu::GpuQuartic::start(&source, &quad_values, r, &self.split_eq)
+                        .map(LowBasisRangeImageStorage::Gpu);
                 }
                 DirectRangePrefixState::Round3 {
                     octet_terms: octet_class_terms(&self.range_poly, &quad_values, r),
@@ -756,7 +774,12 @@ impl<E: Field + Ring + Unreduced> LowBasisRangeCheckProver<E> {
                 };
                 let (range_image, next_round_poly) = if self.rounds_completed + 1 < self.num_vars {
                     let (range_image, poly) =
-                        self.fuse_live_prefix_and_compute_round(next_live, folds_for_tile);
+                        self.fuse_live_prefix_and_compute_round(next_live, |start, out| {
+                            let fold = folds_for_tile(start..start + out.len());
+                            for (i, value) in out.iter_mut().enumerate() {
+                                *value = fold(start + i);
+                            }
+                        });
                     (range_image, Some(poly))
                 } else {
                     (
@@ -765,14 +788,14 @@ impl<E: Field + Ring + Unreduced> LowBasisRangeCheckProver<E> {
                     )
                 };
                 self.cached_round_poly = next_round_poly;
-                return LowBasisRangeImageStorage::Materialized(range_image);
+                return Ok(LowBasisRangeImageStorage::Materialized(range_image));
             }
         };
-        LowBasisRangeImageStorage::OctetPrefix(OctetPrefix {
+        Ok(LowBasisRangeImageStorage::OctetPrefix(OctetPrefix {
             digits: source,
             width,
             state,
-        })
+        }))
     }
 }
 
@@ -802,6 +825,15 @@ mod histogram_tests {
                     if message == format!("octet digit width must be one to eight; got {width}")
             ));
         }
+    }
+
+    #[test]
+    fn short_histograms_limit_merges_and_cover_all_tiles() {
+        let plan = histogram_task_plan::<Prime128Offset275>(22, 1 << 16, 16);
+        assert_eq!(plan.task_count, 3);
+        assert!((0..plan.task_count)
+            .flat_map(|task| plan.tile_range(task, 22))
+            .eq(0..22));
     }
 
     #[test]

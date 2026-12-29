@@ -16,6 +16,12 @@ pub(crate) mod operation_plans;
 mod owned;
 mod owned_commit;
 mod owned_prefix;
+#[cfg(all(
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_feature = "neon"
+))]
+pub(crate) mod p64;
 pub(crate) mod plans;
 mod prepared_opening;
 pub(crate) mod recursive;
@@ -431,11 +437,11 @@ where
         let lease = binding.scope_lease().clone();
         let session =
             crate::opaque::CpuStage1SessionHandle::new(binding, lease, relation_handle, plan)?;
-        #[cfg(akita_fold_metal)]
+        #[cfg(akita_gpu)]
         let session = {
             let mut session = session;
-            if self.metal_kernels {
-                session.session_state.enable_metal_kernels();
+            if self.gpu_kernels {
+                session.session_state.enable_gpu_kernels();
             }
             session
         };
@@ -578,7 +584,7 @@ where
             self.prepared()?,
             relation_handle,
             plan,
-            self.metal_kernels,
+            self.gpu_kernels,
         )?;
         let binding = self.next_binding(parent)?;
         let lease = binding.scope_lease().clone();

@@ -43,6 +43,21 @@ use setup_columns::{
 };
 use sinks::{compile_et_block_range, compile_z_position_range, EtWeightSink, ZWeightSink};
 
+fn independent_weights<A: Send, B: Send>(
+    first: impl FnOnce() -> Result<A, AkitaError> + Send,
+    second: impl FnOnce() -> Result<B, AkitaError> + Send,
+) -> Result<(A, B), AkitaError> {
+    #[cfg(feature = "parallel")]
+    {
+        let (a, b) = rayon::join(first, second);
+        Ok((a?, b?))
+    }
+    #[cfg(not(feature = "parallel"))]
+    {
+        Ok((first()?, second()?))
+    }
+}
+
 /// Source of setup-matrix relation weights for this evaluation.
 #[derive(Clone, Copy)]
 pub(crate) enum RelationSetupSource<'a, F: Field> {
@@ -233,7 +248,7 @@ pub(crate) fn build_relation_lane_weights<F, E>(
 ) -> Result<RelationLaneWeights<E>, AkitaError>
 where
     F: Field + CanonicalEncoding + akita_serialization::AkitaSerialize,
-    E: FpExtEncoding<F> + Ring + ExtField<F> + MulBaseUnreduced<F>,
+    E: FpExtEncoding<F> + Ring + ExtField<F> + MulBaseUnreduced<F> + 'static,
 {
     let compilation = validate_relation_inputs(&inputs)?;
     let RelationLaneWeightInputs {
@@ -347,43 +362,42 @@ where
             }
             lanes
         };
-        let d_setup_accs = if let Some(setup) = compilation.setup_sources.as_ref() {
-            let _span = tracing::info_span!("relation_weight_d_setup_columns").entered();
-            Some(contract_setup_columns(
-                &setup.d,
-                group_plan.rows.d_setup_range.clone(),
-                &compilation.plan.d_row_weights,
-                1,
-                1,
-                |coefficients| {
-                    Ok(vec![MulBaseUnreduced::dot_base(
-                        &group_alpha_pows_d,
-                        coefficients,
-                    )])
-                },
-            )?)
-        } else {
-            None
-        };
-        let b_setup_accs = if let Some(group_setup) = group_setup {
-            let _span = tracing::info_span!("relation_weight_b_setup_columns").entered();
-            Some(contract_setup_columns(
-                &group_setup.b,
-                0..group_plan.witness.b_width,
-                &group_plan.rows.b_setup_row_weights,
-                group_plan.witness.slice_count,
-                1,
-                |coefficients| {
-                    Ok(vec![MulBaseUnreduced::dot_base(
-                        &group_alpha_pows_b,
-                        coefficients,
-                    )])
-                },
-            )?)
-        } else {
-            None
-        };
-
+        let (d_setup_accs, b_setup_accs) = independent_weights(
+            || {
+                compilation
+                    .setup_sources
+                    .as_ref()
+                    .map(|setup| {
+                        let _span =
+                            tracing::info_span!("relation_weight_d_setup_columns").entered();
+                        contract_setup_columns(
+                            &setup.d,
+                            group_plan.rows.d_setup_range.clone(),
+                            &compilation.plan.d_row_weights,
+                            1,
+                            1,
+                            |coefficients| Ok([setup_dot(&group_alpha_pows_d, coefficients)]),
+                        )
+                    })
+                    .transpose()
+            },
+            || {
+                group_setup
+                    .map(|group_setup| {
+                        let _span =
+                            tracing::info_span!("relation_weight_b_setup_columns").entered();
+                        contract_setup_columns(
+                            &group_setup.b,
+                            0..group_plan.witness.b_width,
+                            &group_plan.rows.b_setup_row_weights,
+                            group_plan.witness.slice_count,
+                            1,
+                            |coefficients| Ok([setup_dot(&group_alpha_pows_b, coefficients)]),
+                        )
+                    })
+                    .transpose()
+            },
+        )?;
         scatter_et(
             group_plan,
             &compilation.witness_layout,
@@ -425,12 +439,7 @@ where
                     &group_plan.rows.a_setup_row_weights,
                     1,
                     1,
-                    |coefficients| {
-                        Ok(vec![MulBaseUnreduced::dot_base(
-                            &group_alpha_pows_a,
-                            coefficients,
-                        )])
-                    },
+                    |coefficients| Ok([setup_dot(&group_alpha_pows_a, coefficients)]),
                 )
             })
             .transpose()?;
@@ -501,3 +510,19 @@ where
 #[cfg(test)]
 #[path = "relation_weights_tests.rs"]
 mod tests;
+
+#[inline]
+fn setup_dot<F: Field + 'static, E: MulBaseUnreduced<F> + 'static>(
+    powers: &[E],
+    coefficients: &[F],
+) -> E {
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ))]
+    if let Some(result) = crate::opaque::p64::base_dot(powers, coefficients) {
+        return result;
+    }
+    E::dot_base(powers, coefficients)
+}

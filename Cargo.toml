@@ -4,6 +4,7 @@ members = [
   "crates/akita-challenges",
   "crates/akita-config",
   "crates/akita-cpu-backend",
+  "crates/akita-cuda",
   "crates/akita-error",
   "crates/akita-pcs",
   "crates/akita-serialization",
@@ -22,7 +23,7 @@ members = [
 # `rust-toolchain.toml` (channel 1.99.1 + RISC-V targets) and applies Jolt's
 # `[patch.crates-io]` overrides for `arkworks-algebra`. Keep it out of this
 # workspace's resolution graph.
-exclude = ["profile/akita-recursion", "fuzz"]
+exclude = ["profile/akita-recursion", "fuzz", "crates/akita-cuda/kernels"]
 resolver = "2"
 
 [workspace.package]

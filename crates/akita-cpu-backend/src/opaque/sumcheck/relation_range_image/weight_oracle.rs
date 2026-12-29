@@ -42,9 +42,9 @@ impl<E: Field> DenseRelationWeights<E> {
 
     pub(crate) fn bind(&mut self, challenge: E)
     where
-        E: jolt_field::Fold,
+        E: jolt_field::Fold + 'static,
     {
-        akita_sumcheck::fold_evals_in_place(&mut self.evaluations, challenge);
+        super::super::bind::dense(&mut self.evaluations, challenge);
         self.live_len = self.live_len.div_ceil(2);
     }
 

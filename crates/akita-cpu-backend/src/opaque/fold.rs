@@ -470,10 +470,13 @@ pub fn aggregate_decompose_fold_witnesses<const D: usize>(
     };
     let first = first?;
     first.ensure_ring_dim::<D>()?;
+    let Some(second) = witnesses.next() else {
+        return Ok(first);
+    };
     let row_count = first.row_count();
     let mut centered_coeffs = first.into_centered_coeffs_flat();
 
-    for witness in witnesses {
+    for witness in std::iter::once(second).chain(witnesses) {
         let witness = witness?;
         add_decompose_fold_witness::<D>(&mut centered_coeffs, row_count, &witness)?;
     }

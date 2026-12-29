@@ -39,14 +39,20 @@ impl<E: Field> LaneProduct<E> {
         let weights = &mut self.weights;
         let tail = weights.get(live..).unwrap_or_default();
         #[cfg(feature = "parallel")]
-        let last_nonzero = tail.par_iter().position_last(|weight| !weight.is_zero());
+        let last_nonzero = tail
+            .par_iter()
+            .with_min_len(2048)
+            .position_last(|weight| !weight.is_zero());
         #[cfg(not(feature = "parallel"))]
         let last_nonzero = tail.iter().rposition(|weight| !weight.is_zero());
         let support = last_nonzero.map_or(live, |last| live + last + 1);
         weights.resize(support, E::zero());
         let (live_weights, tail) = weights.split_at_mut(live);
         if weight_scale != E::one() {
-            cfg_iter_mut!(tail).for_each(|weight| *weight *= weight_scale);
+            let weights = cfg_iter_mut!(tail);
+            #[cfg(feature = "parallel")]
+            let weights = weights.with_min_len(1024);
+            weights.for_each(|weight| *weight *= weight_scale);
         }
         linear_terms.drain_into_lane_weights(live_weights, weight_scale);
     }

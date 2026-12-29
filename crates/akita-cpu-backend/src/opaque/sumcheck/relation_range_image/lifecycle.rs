@@ -64,7 +64,7 @@ impl<E: Field + Ring + Unreduced> RelationRangeImageProver<E> {
         relation_linear_claim: E,
         linear_terms: PreparedProverLinearTerms<E>,
         additional_relation_terms: Option<AdditionalRelationTerms<E>>,
-        metal_kernels: bool,
+        gpu_kernels: bool,
     ) -> Result<Self, AkitaError>
     where
         E: 'static,
@@ -189,7 +189,7 @@ impl<E: Field + Ring + Unreduced> RelationRangeImageProver<E> {
                     b,
                     live_lane_count,
                     coefficient_bits,
-                    metal_kernels,
+                    gpu_kernels,
                 )?;
                 match engine {
                     Some(engine) => Phase::CompactPrefix {
@@ -239,7 +239,7 @@ impl<E: Field + Ring + Unreduced> RelationRangeImageProver<E> {
             cached_round_message: None,
             rounds_completed: 0,
         };
-        state.advance_phase(&mut phase);
+        state.advance_phase(&mut phase)?;
         Ok(Self { phase, state })
     }
 
@@ -308,7 +308,10 @@ impl<E: Field + Ring + Unreduced> RelationRangeImageProver<E> {
         Ok(virtual_claim + witness * relation_weight + additional)
     }
 
-    pub(super) fn additional_round_message(&self) -> Option<RoundMessage<E>> {
+    pub(super) fn additional_round_message(&self) -> Option<RoundMessage<E>>
+    where
+        E: 'static,
+    {
         let additional = self.state.additional_relation_terms.as_ref()?;
         Some(match &self.phase {
             Phase::CompactPrefix {
@@ -328,7 +331,10 @@ impl<E: Field + Ring + Unreduced> RelationRangeImageProver<E> {
 }
 
 impl<E: Field + Ring + Unreduced> RelationRoundState<E> {
-    pub(super) fn advance_phase(&mut self, phase: &mut Phase<E>) {
+    pub(super) fn advance_phase(&mut self, phase: &mut Phase<E>) -> Result<(), AkitaError>
+    where
+        E: 'static,
+    {
         if let Phase::CompactPrefix {
             witness,
             weights,
@@ -340,7 +346,7 @@ impl<E: Field + Ring + Unreduced> RelationRoundState<E> {
                     witness.view(),
                     &self.split_eq,
                     self.split_eq.prepare_linear_q_recovery(),
-                );
+                )?;
                 let mut relation =
                     engine.relation_message(weights.common_alpha_factor(), &self.linear_terms);
                 let norm_poly = self.norm_poly_from_prefix(norm);
@@ -349,14 +355,15 @@ impl<E: Field + Ring + Unreduced> RelationRoundState<E> {
                 self.prev_norm_poly = Some(norm_poly);
                 *phase = Phase::Coefficient {
                     witness: WitnessState::FoldedSuffix(folded),
+                    relation_moments: (weights.common_alpha_factor().len() > 2)
+                        .then(|| engine.take_relation_moments()),
                     relation: CoefficientRelation::Factored(weights.take()),
-                    relation_moments: None,
                 };
             }
         }
 
         if self.rounds_completed < self.coefficient_bits() {
-            return;
+            return Ok(());
         }
         if let Phase::Coefficient {
             witness, relation, ..
@@ -396,6 +403,7 @@ impl<E: Field + Ring + Unreduced> RelationRoundState<E> {
                 lane.prepare_weights(self.live_lane_count, weight_scale, &mut self.linear_terms);
             }
         }
+        Ok(())
     }
 
     #[inline]

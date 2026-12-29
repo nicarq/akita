@@ -24,7 +24,10 @@ impl<E: Field + Ring + Unreduced> LowBasisRangeCheckProver<E> {
         live_x_cols: usize,
         col_bits: usize,
         ring_bits: usize,
-    ) -> Result<Self, AkitaError> {
+    ) -> Result<Self, AkitaError>
+    where
+        E: 'static,
+    {
         let basis = plan.basis();
         let range_poly = RangePoly::new(basis)?;
         let num_vars = col_bits.checked_add(ring_bits).ok_or_else(|| {
@@ -88,11 +91,12 @@ impl<E: Field + Ring + Unreduced> LowBasisRangeCheckProver<E> {
             };
         Ok(Self {
             range_image,
-            #[cfg(akita_fold_metal)]
-            metal_kernels: false,
+            #[cfg(akita_gpu)]
+            gpu_kernels: false,
             zero_pages: Vec::new(),
             split_eq,
             range_poly,
+            live_kernels: live_prefix::LiveKernels::new(range_poly),
             live_x_cols,
             col_bits,
             num_vars,
@@ -116,9 +120,9 @@ impl<E: Field + Ring + Unreduced> LowBasisRangeCheckProver<E> {
                     range_image.len(),
                 ))),
             },
-            #[cfg(akita_fold_metal)]
-            LowBasisRangeImageStorage::Metal(_) => Err(AkitaError::Internal(
-                "range image stayed on Metal after the final fold".into(),
+            #[cfg(akita_gpu)]
+            LowBasisRangeImageStorage::Gpu(_) => Err(AkitaError::Internal(
+                "range image stayed on the GPU after the final fold".into(),
             )),
             LowBasisRangeImageStorage::OctetPrefix(_) => Err(AkitaError::Internal(
                 "range image stayed in the octet prefix after the final fold".into(),

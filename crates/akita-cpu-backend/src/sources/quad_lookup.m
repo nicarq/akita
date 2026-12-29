@@ -6,20 +6,20 @@ typedef struct {
       skipLinear, outputMainElements, witnessMainBytes, materialize;
 } PackedQuadShape;
 
-@interface AKPackedQuadSource : NSObject {
+@interface PGLAKPackedQuadSource : NSObject {
 @public
   id<MTLBuffer> main;
   id<MTLBuffer> tail;
   size_t quadPairs;
 }
 @end
-@implementation AKPackedQuadSource
+@implementation PGLAKPackedQuadSource
 @end
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
 static id<MTLComputePipelineState> lookupPipeline, reducePipeline;
-int akita_quad_lookup_buffers_fit(size_t limit, size_t body, size_t tail,
+int pgl_akita_quad_lookup_buffers_fit(size_t limit, size_t body, size_t tail,
                                   size_t largestCopy) {
   return body <= limit && MAX(tail, 16) <= limit && largestCopy <= limit;
 }
@@ -29,8 +29,7 @@ static id<MTLBuffer> alias(void *pointer, size_t length) {
                                   options:MTLResourceStorageModeShared
                               deallocator:nil];
 }
-void *akita_quad_lookup_open(const uint8_t *bytes, size_t length,
-                             const char *source) {
+int pgl_akita_quad_lookup_prepare(const char *source) {
   @autoreleasepool {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -52,47 +51,55 @@ void *akita_quad_lookup_open(const uint8_t *bytes, size_t length,
                       [library newFunctionWithName:@"reduce_packed_quad_norm"]
                                                 error:&err];
     });
+    return queue && lookupPipeline.threadExecutionWidth == 32 &&
+           reducePipeline.threadExecutionWidth == 32 &&
+           lookupPipeline.maxTotalThreadsPerThreadgroup >= 128 &&
+           reducePipeline.maxTotalThreadsPerThreadgroup >= 96;
+  }
+}
+void *pgl_akita_quad_lookup_open(const uint8_t *bytes, size_t length,
+                             const char *source) {
+  @autoreleasepool {
     size_t page = getpagesize(), body = length / page * page,
            tail = length - body;
-    if (!lookupPipeline || !reducePipeline ||
-        lookupPipeline.threadExecutionWidth != 32 ||
-        reducePipeline.threadExecutionWidth != 32 ||
-        lookupPipeline.maxTotalThreadsPerThreadgroup < 128 ||
-        reducePipeline.maxTotalThreadsPerThreadgroup < 96 || !body ||
+    if (!pgl_akita_quad_lookup_prepare(source) || !body ||
         length > UINT32_MAX || length % 3 ||
-        !akita_quad_lookup_buffers_fit(device.maxBufferLength, body, tail, 0) ||
-        ((uintptr_t)bytes % page))
+        !pgl_akita_quad_lookup_buffers_fit(device.maxBufferLength, body, tail, 0))
       return NULL;
-    id<MTLBuffer> mainBuffer = alias((void *)bytes, body),
+    id<MTLBuffer> mainBuffer =
+                      (uintptr_t)bytes % page
+                          ? [device newBufferWithBytes:bytes length:body options:0]
+                          : alias((void *)bytes, body),
                   tailBuffer = [device newBufferWithLength:MAX(tail, 16)
                                                    options:0];
     if (!mainBuffer || !tailBuffer)
       return NULL;
     memcpy(tailBuffer.contents, (char *)bytes + body, tail);
-    AKPackedQuadSource *owner = [AKPackedQuadSource new];
+    PGLAKPackedQuadSource *owner = [PGLAKPackedQuadSource new];
     owner->main = mainBuffer;
     owner->tail = tailBuffer;
     owner->quadPairs = length / 3;
     return (__bridge_retained void *)owner;
   }
 }
-void akita_quad_lookup_close(void *h) {
+void pgl_akita_quad_lookup_close(void *h) {
   @autoreleasepool {
     (void)CFBridgingRelease(h);
   }
 }
-int akita_quad_lookup_round(void *h, uint32_t quadsPerEntry, uint32_t pairs,
+int pgl_akita_quad_lookup_round(void *h, uint32_t quadsPerEntry, uint32_t pairs,
                             uint32_t classCount, const void *lookupValues,
                             const void *lowWeights, uint32_t lowLength,
                             const void *highWeights, uint32_t highLength,
                             int skipLinear, void *target, void *total) {
   @autoreleasepool {
-    AKPackedQuadSource *owner = (__bridge AKPackedQuadSource *)h;
+    PGLAKPackedQuadSource *owner = (__bridge PGLAKPackedQuadSource *)h;
     id<MTLBuffer> mainBuffer = owner->main;
     size_t page = getpagesize(), length = target ? (size_t)pairs * 32 : 0,
            body = length / page * page, tail = length - body;
+    BOOL copyBody = (uintptr_t)target % page != 0;
     if (!pairs || (uint64_t)pairs * quadsPerEntry != owner->quadPairs ||
-        !lowLength || ((uintptr_t)target % page) ||
+        !lowLength ||
         highLength < (pairs + lowLength - 1) / lowLength)
       return 0;
     PackedQuadShape shape = {quadsPerEntry,
@@ -110,7 +117,7 @@ int akita_quad_lookup_round(void *h, uint32_t quadsPerEntry, uint32_t pairs,
            partialBytes = (size_t)shape.groupCount * 48;
     size_t largestCopy =
         MAX(MAX(lookupBytes, lowBytes), MAX(highBytes, partialBytes));
-    if (!akita_quad_lookup_buffers_fit(device.maxBufferLength, body, tail,
+    if (!pgl_akita_quad_lookup_buffers_fit(device.maxBufferLength, body, tail,
                                        largestCopy))
       return 0;
     id<MTLBuffer> lookupTable = [device newBufferWithBytes:lookupValues
@@ -127,7 +134,9 @@ int akita_quad_lookup_round(void *h, uint32_t quadsPerEntry, uint32_t pairs,
                       newBufferWithLength:partialBytes
                                   options:MTLResourceStorageModePrivate],
                   result = [device newBufferWithLength:48 options:0];
-    id<MTLBuffer> out = body ? alias(target, body) : edge;
+    id<MTLBuffer> out = !body      ? edge
+                        : copyBody ? [device newBufferWithLength:body options:0]
+                                   : alias(target, body);
     if (!lookupTable || !lowBuffer || !highBuffer || !out || !edge ||
         !partial || !result)
       return 0;
@@ -157,6 +166,8 @@ int akita_quad_lookup_round(void *h, uint32_t quadsPerEntry, uint32_t pairs,
     if (command.status != MTLCommandBufferStatusCompleted)
       return 0;
     memcpy(total, result.contents, 48);
+    if (body && copyBody)
+      memcpy(target, out.contents, body);
     if (tail)
       memcpy((char *)target + body, edge.contents, tail);
     return 1;

@@ -230,7 +230,7 @@ where
     }
     let expanded = crate::opaque::ComputeBackendSetup::prepared_expanded_setup(backend, prepared);
     let ctx = OperationCtx::new(backend, prepared, expanded)?;
-    let witness_handle = cpu_recursive_witness_build(
+    cpu_recursive_witness_build(
         relation,
         witness,
         &ctx,
@@ -238,8 +238,7 @@ where
         &level,
         plan.commitment_ring_dimension(),
         binding,
-    )?;
-    Ok(witness_handle)
+    )
 }
 
 fn prepare_relation_payload<F, B>(

@@ -61,11 +61,25 @@ fn fold<F: Field + CanonicalEncoding, const D: usize>(
     ranges: &[Range<usize>],
     positions: usize,
     shape: DigitShape,
+    _gpu_kernels: bool,
 ) -> Result<Vec<DecomposeFoldWitness>, AkitaError> {
     if shape.num_digits == 0 {
         return Err(AkitaError::InvalidInput(
             "field run fold digit count must be nonzero".into(),
         ));
+    }
+    #[cfg(akita_cuda)]
+    if let Some(cells) = _gpu_kernels
+        .then(|| source.gpu_cells())
+        .transpose()?
+        .flatten()
+    {
+        if let Some(rows) = cells.fold::<D>(challenges, ranges, positions, shape)? {
+            return Ok(rows
+                .into_iter()
+                .map(DecomposeFoldWitness::from_centered_rows)
+                .collect());
+        }
     }
     let digits = RunDigits::<F, D>::new(source, shape)?;
     Ok(
@@ -74,6 +88,50 @@ fn fold<F: Field + CanonicalEncoding, const D: usize>(
             .map(DecomposeFoldWitness::from_centered_rows)
             .collect(),
     )
+}
+
+fn packing_partials<F, E, const D: usize>(
+    poly: &FieldRunPoly<F>,
+    weights: &FusedPackingWeights<'_, E>,
+    _gpu_kernels: bool,
+) -> Result<SubringCoefficientPackingPartials<F>, AkitaError>
+where
+    F: Field + CanonicalEncoding,
+    E: ExtField<F> + akita_types::FpExtEncoding<F> + MulBaseUnreduced<F>,
+{
+    let point = weights.tables().point();
+    let logical_rings = <FieldRunPoly<F> as RootPolyShape<F, D>>::num_ring_elems(poly);
+    if logical_rings != point.num_live_positions() {
+        return Err(AkitaError::InvalidSize {
+            expected: point.num_live_positions(),
+            actual: logical_rings,
+        });
+    }
+    #[cfg(akita_cuda)]
+    if let Some(cells) = _gpu_kernels
+        .then(|| poly.gpu_cells())
+        .transpose()?
+        .flatten()
+    {
+        if let Some(coordinates) = cells.pack::<F, E, D>(poly.num_vars(), weights)? {
+            return SubringCoefficientPackingPartials::new(
+                point.geometry(),
+                point.num_live_blocks(),
+                coordinates,
+            );
+        }
+    }
+    let rings = RunRings::<F, D>(poly);
+    let coordinates = coefficient_packing_partials_from_position_source::<F, E, _, D>(
+        weights,
+        poly.num_vars(),
+        rings.num_rings(),
+        None,
+        |block| rings.constant_value(block),
+        |position| rings.values(position),
+        |_, coefficient, value| value.coefficients()[coefficient],
+    )?;
+    SubringCoefficientPackingPartials::new(point.geometry(), point.num_live_blocks(), coordinates)
 }
 
 impl<F, E, const D: usize> OpeningFoldKernel<&FieldRunPoly<F>, F, D> for CpuBackend<F, E>
@@ -149,6 +207,7 @@ where
             std::slice::from_ref(&(0..blocks)),
             positions,
             shape,
+            self.gpu_kernels,
         )?
         .pop()
         .ok_or_else(|| AkitaError::InvalidInput("field run fold produced no chunk".into()))
@@ -207,6 +266,7 @@ where
                 ranges,
                 positions,
                 shape,
+                self.gpu_kernels,
             )?) {
                 chunk.push(Ok(witness));
             }
@@ -238,35 +298,15 @@ where
         source: RunBatchView<'_, F, D>,
         plan: SubringCoefficientPackingPlan<'_, E>,
     ) -> Result<Vec<SubringCoefficientPackingPartials<F>>, AkitaError> {
-        let point = plan.tables.point();
         let weights = FusedPackingWeights::new(plan.tables)?;
         source
             .0
             .iter()
-            .map(|poly| {
-                let logical_rings = <FieldRunPoly<F> as RootPolyShape<F, D>>::num_ring_elems(poly);
-                if logical_rings != point.num_live_positions() {
-                    return Err(AkitaError::InvalidSize {
-                        expected: point.num_live_positions(),
-                        actual: logical_rings,
-                    });
-                }
-                let rings = RunRings::<F, D>(poly);
-                let coordinates = coefficient_packing_partials_from_position_source::<F, E, _, D>(
-                    &weights,
-                    FieldRunPoly::<F>::num_vars(poly),
-                    rings.num_rings(),
-                    None,
-                    |block| rings.constant_value(block),
-                    |position| rings.values(position),
-                    |_, coefficient, value| value.coefficients()[coefficient],
-                )?;
-                SubringCoefficientPackingPartials::new(
-                    point.geometry(),
-                    point.num_live_blocks(),
-                    coordinates,
-                )
-            })
+            .map(|poly| packing_partials::<F, E, D>(poly, &weights, self.gpu_kernels))
             .collect()
     }
 }
+
+#[cfg(all(test, akita_cuda))]
+#[path = "../../../tests/unit/gpu_source.rs"]
+mod gpu_source_tests;

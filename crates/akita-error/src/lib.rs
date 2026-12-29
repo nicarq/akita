@@ -62,4 +62,9 @@ pub enum AkitaError {
     /// [`AkitaError::InvalidProof`].
     #[error("Internal error: {0}")]
     Internal(String),
+
+    /// A compute device could not be opened, or did not finish a kernel. The
+    /// prover reports this instead of repeating the work elsewhere.
+    #[error("Compute device error: {0}")]
+    Device(String),
 }

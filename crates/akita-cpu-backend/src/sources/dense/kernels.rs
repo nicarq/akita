@@ -84,7 +84,7 @@ where
             plan.num_positions_per_block,
             plan.num_digits,
             plan.log_basis,
-            self.metal_kernels,
+            self.gpu_kernels,
         )
     }
 }
@@ -135,7 +135,7 @@ where
                                 num_positions_per_block,
                                 num_digits,
                                 log_basis,
-                                self.metal_kernels,
+                                self.gpu_kernels,
                             )
                         }),
                 )?,
@@ -160,7 +160,7 @@ where
                             num_positions_per_block,
                             num_digits,
                             log_basis,
-                            self.metal_kernels,
+                            self.gpu_kernels,
                         )?)
                     {
                         chunk.push(Ok(witness));
@@ -180,7 +180,7 @@ where
 pub(crate) fn dense_coefficient_packing_partials<F, E, const D: usize>(
     source: DenseBatchView<'_, F, D>,
     fused_weights: &FusedPackingWeights<'_, E>,
-    _metal_kernels: bool,
+    _gpu_kernels: bool,
 ) -> Result<Vec<SubringCoefficientPackingPartials<F>>, AkitaError>
 where
     F: Field + CanonicalEncoding,
@@ -201,6 +201,21 @@ where
                 });
             }
             let live_coeff_len = poly.nonzero_coeff_len();
+            #[cfg(akita_cuda)]
+            if let Some(cells) = _gpu_kernels
+                .then(|| poly.gpu_cells())
+                .transpose()?
+                .flatten()
+            {
+                let vars = RootPolyMeta::<F>::num_vars(*poly);
+                if let Some(coordinates) = cells.pack::<F, E, D>(vars, fused_weights)? {
+                    return SubringCoefficientPackingPartials::new(
+                        point.geometry(),
+                        point.num_live_blocks(),
+                        coordinates,
+                    );
+                }
+            }
             #[cfg(any(akita_packing_sme, akita_fold_metal))]
             if let Some(packing) = poly
                 .fixed_fold_ntt
@@ -211,7 +226,7 @@ where
                     RootPolyMeta::<F>::num_vars(*poly),
                     &poly.field_coeffs()[..live_coeff_len],
                     fused_weights,
-                    if _metal_kernels {
+                    if _gpu_kernels {
                         poly.shared_words()
                     } else {
                         None
@@ -305,6 +320,6 @@ where
         plan: SubringCoefficientPackingPlan<'_, E>,
     ) -> Result<Vec<SubringCoefficientPackingPartials<F>>, AkitaError> {
         let fused_weights = FusedPackingWeights::new(plan.tables)?;
-        dense_coefficient_packing_partials(source, &fused_weights, self.metal_kernels)
+        dense_coefficient_packing_partials(source, &fused_weights, self.gpu_kernels)
     }
 }

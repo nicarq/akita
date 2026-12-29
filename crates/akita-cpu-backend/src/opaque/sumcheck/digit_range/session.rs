@@ -96,15 +96,16 @@ impl<E: Field + Ring + Fold + Unreduced + 'static> ActiveStage<E> {
         }
     }
 
-    fn bind(&mut self, round: usize, challenge: E) {
+    fn bind(&mut self, round: usize, challenge: E) -> Result<(), AkitaError> {
         match self {
-            Self::Low(p) => p.ingest_challenge(round, challenge),
+            Self::Low(p) => return p.bind_challenge(round, challenge),
             Self::Product2(p) => p.ingest_challenge(round, challenge),
             Self::Product4(p) => p.ingest_challenge(round, challenge),
             Self::Product8(p) => p.ingest_challenge(round, challenge),
             Self::Leaf(p) => p.ingest_challenge(round, challenge),
             Self::Fused(p) => p.ingest_challenge(round, challenge),
         }
+        Ok(())
     }
 
     fn finalize(&mut self) {
@@ -168,13 +169,13 @@ pub(crate) struct DigitRangeSession<E: Field> {
 }
 
 impl<E: Field + Ring + Fold + Unreduced + 'static> DigitRangeSession<E> {
-    #[cfg(akita_fold_metal)]
-    pub(crate) fn enable_metal_kernels(&mut self) {
+    #[cfg(akita_gpu)]
+    pub(crate) fn enable_gpu_kernels(&mut self) {
         if std::any::TypeId::of::<E>()
             == std::any::TypeId::of::<jolt_field::Ext2<jolt_field::Prime64Offset59>>()
         {
             if let Some(ActiveStage::Low(prover)) = &mut self.active {
-                prover.metal_kernels = true;
+                prover.gpu_kernels = true;
             }
         }
     }
@@ -422,7 +423,7 @@ impl<E: Field + Ring + Fold + Unreduced + 'static> DigitRangeSession<E> {
         let active = self.active.as_mut().ok_or_else(|| {
             AkitaError::Internal("stage 1 challenge binding has no active stage".into())
         })?;
-        active.bind(round, challenge);
+        active.bind(round, challenge)?;
         self.point.push(challenge);
         self.next_round += 1;
         if self.next_round == active.num_rounds() {

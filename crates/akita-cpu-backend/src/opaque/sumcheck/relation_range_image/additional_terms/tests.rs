@@ -125,9 +125,11 @@ fn multi_task_rounds_and_binds_match_serial_reference() {
         F::from_u64(13),
     )
     .unwrap();
-    assert!(parent_ranges(&terms.weights)
-        .iter()
-        .any(|range| range.len() == TASK_WEIGHTS + 1));
+    for task_weights in [ROUND_TASK_WEIGHTS, BIND_TASK_WEIGHTS] {
+        assert!(parent_ranges(&terms.weights, task_weights)
+            .iter()
+            .any(|range| range.len() == task_weights + 1));
+    }
     let mut folded = witness
         .iter()
         .map(|&digit| F::from_i64(i64::from(digit)))

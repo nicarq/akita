@@ -590,6 +590,21 @@ unsafe fn forward<V: Lanes, const D: usize>(
         let m = Modulus::<V>::splat(prime.p);
         let fwd = Table::new(&tw.fwd_twiddles, &tw.quotients.fwd);
         forward_pass::<V, D, true>(a, D / 2, fwd, m, load_first);
+        forward_remaining::<V, D>(a, prime, fwd, m);
+    }
+}
+
+#[inline(always)]
+unsafe fn forward_remaining<V: Lanes, const D: usize>(
+    a: *mut V::Elem,
+    prime: NttPrime<V::Elem>,
+    fwd: Table<V::Elem>,
+    m: Modulus<V>,
+) where
+    V::Elem: Width,
+{
+    // SAFETY: the caller completed the first pass over D elements with V enabled.
+    unsafe {
         let five = D.trailing_zeros() % 2 == 1;
         let tail_len = if five { 16 } else { 8 };
         let mut len = D / 8;
@@ -682,6 +697,30 @@ unsafe fn forward_digits<V: Lanes, const D: usize>(
 ) where
     V::Elem: Width,
 {
+    #[cfg(target_arch = "x86_64")]
+    if matches!(D, 128 | 1024) && V::LANES == 8 && size_of::<V::Elem>() == 4 {
+        let dst = a.as_mut_ptr().cast();
+        let fwd = Table::new(&tw.fwd_twiddles, &tw.quotients.fwd);
+        // SAFETY: AVX2 is enabled. Each disjoint input and output quarter
+        // contains D/4 entries, a multiple of eight. The last eight-wide
+        // twiddle load starts at 3*D/4 - 1 + (D/4 - 8).
+        unsafe {
+            core::arch::asm!(
+                include_str!("digits.s"),
+                size = const D, quarter = const D/4,
+                a = in(reg) dst, digits = in(reg) digits.as_ptr(),
+                p = in(reg) &prime.p, index = inout(reg) 0usize => _,
+                psi = in(reg) tw.psi_pows_r2.as_ptr(), psi_q = in(reg) tw.quotients.psi_r2.as_ptr(),
+                w = in(reg) fwd.values, w_q = in(reg) fwd.quotients,
+                out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _,
+                out("ymm4") _, out("ymm5") _, out("ymm6") _, out("ymm7") _,
+                out("ymm8") _, out("ymm9") _, out("ymm10") _, out("ymm11") _,
+                out("ymm12") _, out("ymm13") _, out("ymm14") _, out("ymm15") _,
+                options(nostack)
+            );
+            return forward_remaining::<V, D>(dst, prime, fwd, Modulus::<V>::splat(prime.p));
+        }
+    }
     let psi_r2 = Table::new(&tw.psi_pows_r2, &tw.quotients.psi_r2);
     let digits = digits.as_ptr();
     // SAFETY: inherited from the caller; `digits` and `psi_r2` have `D` entries.

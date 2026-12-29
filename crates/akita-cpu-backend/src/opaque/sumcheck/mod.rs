@@ -4,6 +4,7 @@
 //! Consumer-owned digit-range, relation/range-image, and stage implementations
 //! live here; recursive witness storage remains in `opaque::recursive`.
 
+pub(super) mod bind;
 pub(crate) mod digit_range;
 mod physical_l2_norm;
 mod prefix_lookup;

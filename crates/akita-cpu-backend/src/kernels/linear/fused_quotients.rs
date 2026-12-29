@@ -1,6 +1,12 @@
 use super::*;
 use std::ops::Range;
 
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_endian = "little"
+))]
+mod centered;
 mod planning;
 mod tail;
 pub(crate) use planning::fused_quotient_matrix_extent;
@@ -173,7 +179,7 @@ fn fused_split_eq_quotients_with_params<
     params: &CrtNttParamSet<W, K, D>,
 ) -> Result<FusedQuotientRows<F, D>, AkitaError> {
     source.validate(plan)?;
-    if plan.max_col == 0 {
+    if plan.max_col == 0 || (plan.n_a == 0 && t_hat.iter().all(is_zero_plane)) {
         return Ok(FusedQuotientRows {
             b_cyclic: vec![CyclotomicRing::<F, D>::zero(); plan.n_b],
             a_quotients: vec![CyclotomicRing::<F, D>::zero(); plan.n_a],
@@ -241,6 +247,13 @@ struct PairedRunScratch<W: PrimeWidth, const K: usize, const D: usize> {
 }
 
 impl<W: PrimeWidth, const K: usize, const D: usize> PairedRunScratch<W, K, D> {
+    const DIRECT_CENTERED: bool = cfg!(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    )) && D == 1024
+        && W::R_LOG == 32;
+
     fn new(batch: usize) -> Self {
         Self {
             neg: Vec::with_capacity(batch),
@@ -337,6 +350,15 @@ fn accumulate_centered_pair_runs<
                         extra.cyc[index].prefetch();
                     }
                 }
+                #[cfg(all(
+                    target_arch = "aarch64",
+                    target_feature = "neon",
+                    target_endian = "little"
+                ))]
+                if PairedRunScratch::<W, K, D>::DIRECT_CENTERED && tail.is_none() {
+                    scratch.push_centered(&rhs[j], params);
+                    continue;
+                }
                 // SAFETY: callers construct `lut` from the maximum absolute
                 // coefficient of the rows covered by `range`.
                 let (neg, cyc) = unsafe { centered_pair_ntt(&rhs[j], params, lut) };
@@ -396,8 +418,10 @@ fn fused_split_eq_quotients_one_shot<
 ) -> FusedQuotientRows<F, D> {
     let digit_lut = (plan.t_len != 0)
         .then(|| DigitMontLut::<W, K>::new_with_digit_bound(params, plan.t_digit_abs_bound));
-    let centered_lut = (plan.z_len != 0 && plan.z_bounds.lut <= u64::from(CENTERED_LUT_MAX_ABS))
-        .then(|| CenteredMontLut::<W, K>::new(params, plan.z_bounds.lut as i32));
+    let centered_lut = (!PairedRunScratch::<W, K, D>::DIRECT_CENTERED
+        && plan.z_len != 0
+        && plan.z_bounds.lut <= u64::from(CENTERED_LUT_MAX_ABS))
+    .then(|| CenteredMontLut::<W, K>::new(params, plan.z_bounds.lut as i32));
     let tw = fused_tile_width(plan, params);
     let num_tiles = plan.max_col.div_ceil(tw);
     let zero = CyclotomicCrtNtt::<W, K, D>::zero();
@@ -414,8 +438,6 @@ fn fused_split_eq_quotients_one_shot<
             let tile_start = tile_idx * tw;
             let tile_end = (tile_start + tw).min(plan.max_col);
             let mut cyclic_scratch = CyclicRunScratch::new(dot_batch);
-            let mut pair_scratch = PairedRunScratch::new(dot_batch);
-
             if let Some(lut) = digit_lut.as_ref() {
                 accumulate_cyclic_i8_runs(
                     source,
@@ -429,6 +451,10 @@ fn fused_split_eq_quotients_one_shot<
                 );
             }
 
+            if tile_start >= plan.z_len {
+                return accs;
+            }
+            let mut pair_scratch = PairedRunScratch::new(dot_batch);
             accumulate_centered_pair_runs(
                 source,
                 z_folded_rings,
@@ -627,8 +653,9 @@ fn accumulate_centered_quotient_rows<
     let Some(chunk_width) = plan.z_chunk_width else {
         return accumulate_centered_quotient_rows_field(source, z_folded_rings, plan, params);
     };
-    let centered_lut = (plan.z_bounds.lut <= u64::from(CENTERED_LUT_MAX_ABS))
-        .then(|| CenteredMontLut::<W, K>::new(params, plan.z_bounds.lut as i32));
+    let centered_lut = (!PairedRunScratch::<W, K, D>::DIRECT_CENTERED
+        && plan.z_bounds.lut <= u64::from(CENTERED_LUT_MAX_ABS))
+    .then(|| CenteredMontLut::<W, K>::new(params, plan.z_bounds.lut as i32));
     let num_chunks = plan.z_len.div_ceil(chunk_width);
     let dot_batch = params.pointwise_dot_batch_size();
 

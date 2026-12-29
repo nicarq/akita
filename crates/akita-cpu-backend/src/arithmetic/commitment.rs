@@ -231,6 +231,13 @@ impl<F: Field, E> CpuBackend<F, E> {
             log_basis: plan.log_basis_inner,
         };
         let (block_ranges, row_width) = dense_commit_blocks(ring_count, nonzero_rings, &plan)?;
+        #[cfg(akita_cuda)]
+        if self.gpu_kernels {
+            let rows = super::gpu_commit::commit_dense(prepared, source, &block_ranges, &plan)?;
+            if let Some(rows) = rows {
+                return Ok(rows);
+            }
+        }
         let signed_digit_kernel =
             signed_digit_kernel_for_setup(shape.log_basis, "for dense commitment")?;
         let params = BalancedDecomposePow2Params::new(shape.num_digits, shape.log_basis);
@@ -239,6 +246,14 @@ impl<F: Field, E> CpuBackend<F, E> {
             params: &params,
             basis: SignedDigitBasis::new(shape.log_basis)?,
         };
+        let skip_zero_planes = cfg!(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        )) && D == 1024
+            && plan.n_a == 1
+            && shape.num_digits == 8
+            && shape.log_basis == 8;
         self.commit_rows(
             prepared,
             plan.n_a,
@@ -247,12 +262,12 @@ impl<F: Field, E> CpuBackend<F, E> {
             &block_ranges,
             shape,
             signed_digit_kernel,
-            false,
+            skip_zero_planes,
             I8CommitPolicy::Dense,
         )
     }
 
-    fn field_run_commit_rows<const D: usize>(
+    pub(super) fn field_run_commit_rows<const D: usize>(
         &self,
         prepared: &CpuPreparedSetup<F>,
         poly: &crate::FieldRunPoly<F>,
@@ -289,13 +304,20 @@ impl<F: Field, E> CpuBackend<F, E> {
                 distinct.push(rings);
             }
         }
-        #[cfg(akita_fold_metal)]
-        let device_rows = if self.metal_kernels && uniform.len() < distinct.len() {
-            super::metal_lookup::commit(prepared, poly, &distinct, &plan, row_width)?
+        #[cfg(akita_gpu)]
+        let device_rows = if self.gpu_kernels && uniform.len() < distinct.len() {
+            #[cfg(akita_cuda)]
+            let rows = super::gpu_commit::commit_field_runs(prepared, poly, &distinct, &plan)?;
+            #[cfg(akita_fold_metal)]
+            let rows = None;
+            match rows {
+                Some(rows) => Some(rows),
+                None => super::gpu_lookup::commit(prepared, poly, &distinct, &plan, row_width)?,
+            }
         } else {
             None
         };
-        #[cfg(not(akita_fold_metal))]
+        #[cfg(not(akita_gpu))]
         let device_rows = None;
         let rows = if let Some(rows) = device_rows {
             rows
@@ -491,8 +513,8 @@ impl<F: Field, E> CpuBackend<F, E> {
             log_basis: log_basis_inner,
         };
         if num_digits_inner == 1 {
-            #[cfg(akita_fold_metal)]
-            if self.metal_kernels
+            #[cfg(akita_gpu)]
+            if self.gpu_kernels
                 && n_rows == 2
                 && signed_digit_kernel == SignedDigitKernel::I8
                 && digits.bounds().fits_balanced_log_basis(log_basis_inner)
@@ -506,19 +528,14 @@ impl<F: Field, E> CpuBackend<F, E> {
                     NttTransformDomain::Negacyclic,
                 )?;
                 if let Some(rows) = prepared.with_shared_ntt::<D, _>(key, |slot| {
-                    Ok(super::metal_packed::commit(
-                        slot,
-                        digits,
-                        row_width,
-                        num_live_blocks,
-                    ))
+                    super::gpu_packed::commit(slot, digits, row_width, num_live_blocks)
                 })? {
                     tracing::debug!(
                         blocks = num_live_blocks,
                         rows = n_rows,
                         cols = row_width,
                         ring_degree = D,
-                        "completed Metal packed recursive commitment"
+                        "completed GPU packed recursive commitment"
                     );
                     return Ok(rows);
                 }

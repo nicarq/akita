@@ -54,3 +54,42 @@ unsafe fn decode_full_block_bmi2_avx2(
         }
     }
 }
+
+pub(super) fn encode_blocks(digits: &[i8], width: u8, output: &mut [u8]) -> usize {
+    let blocks = digits.len() / DIGITS_PER_BLOCK;
+    if blocks == 0 || !std::is_x86_feature_detected!("bmi2") {
+        return 0;
+    }
+    let input = &digits[..blocks * DIGITS_PER_BLOCK];
+    match width {
+        1 => pack::<1>(input, output),
+        2 => pack::<2>(input, output),
+        3 => pack::<3>(input, output),
+        4 => pack::<4>(input, output),
+        5 => pack::<5>(input, output),
+        6 => pack::<6>(input, output),
+        7 => pack::<7>(input, output),
+        _ => return 0,
+    }
+    blocks
+}
+
+fn pack<const WIDTH: usize>(digits: &[i8], output: &mut [u8]) {
+    const { assert!(WIDTH > 0 && WIDTH < 8) }
+    let mask = ((1u64 << WIDTH) - 1) * 0x0101_0101_0101_0101;
+    let groups = digits.as_chunks::<8>().0;
+    let dst = &mut output.as_chunks_mut::<WIDTH>().0[..groups.len()];
+    for (group, slot) in groups.iter().zip(dst) {
+        let bytes = u64::from_le_bytes(group.map(|d| d as u8));
+        let packed: u64;
+        // SAFETY: encode_blocks checks BMI2. PEXT uses only register operands.
+        unsafe {
+            core::arch::asm!(
+                "pext {packed}, {bytes}, {mask}",
+                packed = lateout(reg) packed, bytes = in(reg) bytes, mask = in(reg) mask,
+                options(pure, nomem, nostack, preserves_flags)
+            );
+        }
+        slot.copy_from_slice(&packed.to_le_bytes()[..WIDTH]);
+    }
+}

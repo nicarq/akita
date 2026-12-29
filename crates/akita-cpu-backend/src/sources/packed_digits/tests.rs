@@ -492,7 +492,7 @@ fn centered_writer_matches_staged_digits_bounds_and_gaps() {
         -0x1000_0000,
         0x1000_0000,
     ];
-    for width in [3, 4] {
+    for width in 3..=6 {
         for (count, levels) in [(1, 1), (17, 7), (129, 10)] {
             let rows: Vec<[i32; 64]> = (0..count)
                 .map(|row| std::array::from_fn(|lane| residues[(row + lane) % residues.len()]))
@@ -527,6 +527,35 @@ fn centered_writer_matches_staged_digits_bounds_and_gaps() {
                 writer.write_at(end + 2, &[1, 2, -1]).unwrap();
             }
             assert_eq!(fused.finish().unwrap(), staged.finish().unwrap());
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn bmi2_encoding_matches_scalar_blocks_and_leaves_the_tail_intact() {
+    if !std::is_x86_feature_detected!("bmi2") {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(91);
+    for width in 1..=8 {
+        for n in [0, 1, 63, 64, 65, 127, 128, 4095, 4096, 4097] {
+            let digits = random_digits(&mut rng, n + 1, width);
+            let input = &digits[1..];
+            let blocks = if width == 8 { 0 } else { n / DIGITS_PER_BLOCK };
+            let end = blocks * 8 * usize::from(width);
+            let mut expected = vec![0u8; end];
+            for (i, &d) in input[..blocks * DIGITS_PER_BLOCK].iter().enumerate() {
+                scalar::encode_at(&mut expected, i, width, d);
+            }
+            let mut actual = vec![0xa5; encoded_byte_len(n, width) + 2];
+            assert_eq!(
+                x86_64::encode_blocks(input, width, &mut actual[1..]),
+                blocks
+            );
+            assert_eq!(&actual[1..1 + end], expected);
+            assert_eq!(actual[0], 0xa5);
+            assert!(actual[1 + end..].iter().all(|&d| d == 0xa5));
         }
     }
 }

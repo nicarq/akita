@@ -1,11 +1,14 @@
-use crate::sources::packed_digits::{PackedQuadPairs, PackedSignedDigits};
+use crate::sources::packed_digits::PackedSignedDigits;
+use akita_error::AkitaError;
 use jolt_field::Field;
 
+/// The class of each quad of digits: expanded for the CPU, or read from the
+/// packed witness by the GPU.
 pub(super) enum QuadClasses {
     Expanded(Vec<u16>),
+    #[cfg(akita_gpu)]
     Packed {
-        #[cfg(akita_fold_metal)]
-        metal: Option<metal::MetalLookup>,
+        gpu: packed::GpuLookup,
         witness: PackedSignedDigits,
     },
 }
@@ -14,43 +17,36 @@ impl QuadClasses {
     pub(super) fn new<E: Field + 'static>(
         witness: &PackedSignedDigits,
         count: usize,
-        metal_kernels: bool,
-    ) -> Self {
-        if metal_kernels
-            && count >= 1 << 20
+        gpu_kernels: bool,
+    ) -> Result<Self, AkitaError> {
+        let gpu_kernels = gpu_kernels
             && std::any::TypeId::of::<E>()
-                == std::any::TypeId::of::<jolt_field::Ext2<jolt_field::Prime64Offset59>>()
-            && PackedQuadPairs::new(witness.view()).is_some()
+                == std::any::TypeId::of::<jolt_field::Ext2<jolt_field::Prime64Offset59>>();
+        #[cfg(akita_gpu)]
+        if gpu_kernels
+            && (1 << 20..=1 << 31).contains(&count)
+            && witness.encoded_bytes().len() * 2 == count * 3
         {
-            #[cfg(akita_fold_metal)]
-            // SAFETY: The following variant retains the immutable witness and drops the handle first.
-            let metal = unsafe { metal::MetalLookup::new(witness.encoded_bytes()) };
-            return Self::Packed {
-                #[cfg(akita_fold_metal)]
-                metal,
+            return Ok(Self::Packed {
+                // SAFETY: This variant retains the immutable witness and drops the handle first.
+                gpu: unsafe { packed::GpuLookup::new(witness.encoded_bytes()) }?,
                 witness: witness.clone(),
-            };
+            });
         }
-
-        Self::Expanded(vec![0; count])
+        #[cfg(not(akita_gpu))]
+        let _ = (witness, gpu_kernels);
+        Ok(Self::Expanded(vec![0; count]))
     }
 
     pub(super) fn len(&self) -> usize {
         match self {
-            Self::Expanded(v) => v.len(),
+            Self::Expanded(classes) => classes.len(),
+            #[cfg(akita_gpu)]
             Self::Packed { witness, .. } => witness.len() / 4,
-        }
-    }
-    pub(super) fn at(&self, i: usize) -> u16 {
-        match self {
-            Self::Expanded(v) => v[i],
-            Self::Packed { witness, .. } => PackedQuadPairs::new(witness.view())
-                .expect("validated packed quad witness")
-                .at(i),
         }
     }
 }
 
-#[cfg(akita_fold_metal)]
-#[path = "packed_lookup_metal.rs"]
-mod metal;
+#[cfg(akita_gpu)]
+#[path = "packed_lookup_gpu.rs"]
+mod packed;

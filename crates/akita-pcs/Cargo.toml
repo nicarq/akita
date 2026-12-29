@@ -61,6 +61,8 @@ setup-sop-structured = ["akita-verifier/setup-sop-structured"]
 keccak256-digests = ["akita-transcript/keccak256-digests"]
 # 64-point NTT and pointwise-dot inlines for a RISC-V guest verifier.
 ntt-inline = ["akita-algebra/ntt-inline"]
+# NVIDIA kernels on x86-64 Linux; see `akita-cpu-backend`.
+cuda = ["akita-cpu-backend/cuda"]
 parallel = [
   "jolt-poly/parallel",
   "dep:rayon",

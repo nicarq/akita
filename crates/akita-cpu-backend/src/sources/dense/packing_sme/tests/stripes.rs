@@ -1,6 +1,8 @@
 use super::{available, PackingStripes, OUTPUT, Q, RING_D, STRIDE};
 use crate::arithmetic::coefficient_packing::FusedPackingWeights;
 use akita_algebra::CyclotomicRing;
+#[cfg(akita_fold_metal)]
+use akita_error::AkitaError;
 use akita_params::{BasisMode, SubringCoefficientPackingGeometry};
 use akita_types::{PreparedSubringCoefficientPackingPoint, SubringCoefficientPackingTables};
 use jolt_field::{Ext2, ExtField, Prime64Offset59, Ring};
@@ -61,7 +63,7 @@ fn assert_sme2_source_matches_scalar(source: &[u64], weights: &[[u64; 2]]) -> [u
     // SAFETY: The callers check SME2 support. Source, weights and output have
     // the lengths required by the geometry checked above.
     let complete = unsafe {
-        super::akita_packing_sme2_source(
+        super::pgl_akita_packing_sme2_source(
             source.as_ptr(),
             weights.as_ptr().cast(),
             weights.len(),
@@ -147,14 +149,19 @@ fn fixed_packing_stripes_match_scalar_products_and_zero_suffix() {
                 .to_vec(),
         );
         let poly = crate::DensePoly::from_shared_canonical_u64_prefix(VARS, words.clone()).unwrap();
-        let gpu_result = gpu_cache
-            .contract::<F, E, RING_D>(VARS, poly.field_coeffs(), &weights, Some(&words))
-            .unwrap();
-        assert_eq!(gpu_result, Some(expected));
-        let handle = gpu_cache.metal.get().unwrap().as_ref().unwrap().handle;
+        let contract = || {
+            gpu_cache.contract::<F, E, RING_D>(VARS, poly.field_coeffs(), &weights, Some(&words))
+        };
+        let failed = crate::gpu::fault::during("coefficient packing", contract);
+        assert!(matches!(failed, Err(AkitaError::Device(_))));
+        assert_eq!(contract().unwrap(), Some(expected));
+        let handle = gpu_cache.metal.get().unwrap().handle;
         let owners = std::sync::Arc::strong_count(&words);
         let row_weights: [[u64; 2]; 8] = std::array::from_fn(|r| [Q - 1 - r as u64, r as u64 + 7]);
-        let output = gpu_cache.weighted_rows(&words, &row_weights).unwrap();
+        let mut output = vec![[0; 2]; words.len() / row_weights.len()];
+        assert!(gpu_cache
+            .weighted_rows_into(&words, &row_weights, &mut output)
+            .unwrap());
         for (i, actual) in output.iter().enumerate() {
             let mut expected = [0u128; 2];
             for (row, weight) in words.chunks_exact(output.len()).zip(row_weights) {
@@ -165,18 +172,12 @@ fn fixed_packing_stripes_match_scalar_products_and_zero_suffix() {
             }
             assert_eq!(*actual, expected.map(|x| x as u64));
         }
-        assert_eq!(
-            gpu_cache.metal.get().unwrap().as_ref().unwrap().handle,
-            handle
-        );
+        assert_eq!(gpu_cache.metal.get().unwrap().handle, handle);
         assert_eq!(std::sync::Arc::strong_count(&words), owners);
-        assert!(gpu_cache
-            .weighted_rows(&std::sync::Arc::new((*words).clone()), &row_weights)
-            .is_none());
-        assert!(
-            gpu_cache.metal.get().is_some_and(Option::is_some),
-            "expected a resident Metal key"
-        );
+        let other = std::sync::Arc::new((*words).clone());
+        assert!(!gpu_cache
+            .weighted_rows_into(&other, &row_weights, &mut output)
+            .unwrap());
     }
     assert!(cache
         .contract::<F, E, RING_D>(VARS, &source[..source.len() - 1], &weights, None)
@@ -186,4 +187,66 @@ fn fixed_packing_stripes_match_scalar_products_and_zero_suffix() {
         .contract::<F, E, RING_D>(VARS - 1, &source, &weights, None)
         .is_err());
     assert!(PackingStripes::new(&rings[..rings.len() - 1], POSITIONS).is_none());
+}
+
+#[cfg(all(akita_packing_sme, feature = "parallel"))]
+#[test]
+fn contractions_that_arrive_during_the_transpose_finish() {
+    if !available() {
+        return;
+    }
+    crate::cache::tests::watchdog(std::time::Duration::from_secs(60), || {
+        const VARS: usize = 21;
+        const POSITIONS: usize = 64;
+        let geometry = SubringCoefficientPackingGeometry::try_new(2, RING_D, 128).unwrap();
+        let point = (0..VARS as u64)
+            .map(|j| E::new(F::from_u64(Q - 5 - j), F::from_u64(7 * j + 19)))
+            .collect::<Vec<_>>();
+        let point = PreparedSubringCoefficientPackingPoint::new(
+            geometry,
+            BasisMode::Lagrange,
+            1024,
+            POSITIONS,
+            VARS,
+            &point,
+        )
+        .unwrap();
+        let tables = SubringCoefficientPackingTables::new(point).unwrap();
+        let weights = FusedPackingWeights::new(&tables).unwrap();
+        let rings = (0..16 * POSITIONS as u64)
+            .map(|ring| {
+                CyclotomicRing::from_coefficients(std::array::from_fn(|i| {
+                    F::from_u64(ring * 131 + i as u64)
+                }))
+            })
+            .collect::<Vec<CyclotomicRing<F, RING_D>>>();
+        let source: Vec<F> = rings
+            .iter()
+            .flat_map(|ring| ring.coefficients().iter().copied())
+            .collect();
+        let contract = |cache: &PackingStripes| {
+            cache
+                .contract::<F, E, RING_D>(VARS, &source, &weights, None)
+                .unwrap()
+                .unwrap()
+        };
+        let expected = contract(&PackingStripes::new(&rings, POSITIONS).unwrap());
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        for round in 0..500 {
+            let cache = PackingStripes::new(&rings, POSITIONS).unwrap();
+            std::thread::scope(|scope| {
+                for caller in 0..8 {
+                    let (cache, contract, expected, pool) = (&cache, &contract, &expected, &pool);
+                    scope.spawn(move || {
+                        let delay = caller * (round % 100) * 5;
+                        std::thread::sleep(std::time::Duration::from_micros(delay));
+                        assert_eq!(&pool.install(|| contract(cache)), expected);
+                    });
+                }
+            });
+        }
+    });
 }

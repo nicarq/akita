@@ -461,6 +461,15 @@ fn assert_fused_transforms_match_scalar<W: PrimeWidth, const D: usize>(
         .iter()
         .all(|x| (0..prime.p.to_i64()).contains(&x.raw().to_i64())));
 
+    if D == 1024 {
+        let varied = std::array::from_fn(|i| ((i * 193) ^ (i >> 3) ^ (i >> 7)) as i8);
+        digits_entry(&mut actual, &varied, prime, &tw);
+        assert_eq!(
+            actual.map(|x| x.raw().to_i64()),
+            expected(varied.map(i64::from))
+        );
+    }
+
     cyclic_digits_entry(&mut actual, &digits, prime, &tw);
     let mut expected_cyclic = digits.map(|x| prime.from_canonical(W::from_i64(i64::from(x))));
     scalar_forward_ntt_cyclic(&mut expected_cyclic, prime, &tw);
@@ -804,4 +813,56 @@ fn avx512_hardware_tests_do_not_skip() {
     fused_ntt_i32_matches_scalar();
     avx512_pointwise_mul_acc_i32_matches_scalar_with_tail();
     avx512_add_reduce_i32_matches_scalar_with_tail();
+}
+
+#[test]
+fn full_lazy_batches_match_signed_montgomery_reduction() {
+    if !std::is_x86_feature_detected!("avx2") {
+        return;
+    }
+    const D: usize = 1024;
+    for prime in Q64_PRIMES
+        .into_iter()
+        .chain(Q128_RAW_PRIMES.map(NttPrime::compute))
+    {
+        let lhs: [[MontCoeff<i32>; D]; 6] =
+            std::array::from_fn(|i| random_mont_array(prime, 120 + i as u64));
+        let rhs: [[MontCoeff<i32>; D]; 6] =
+            std::array::from_fn(|i| random_mont_array(prime, 310 + i as u64));
+        let l = lhs.each_ref().map(|row| row.as_ptr().cast::<i32>());
+        let r = rhs.each_ref().map(|row| row.as_ptr().cast::<i32>());
+        for count in 1..=I32_LAZY_DOT_BATCH {
+            let initial = random_mont_array::<_, D>(prime, 733);
+            for len in [64, 128, 256, 1024] {
+                let mut actual = initial;
+                // SAFETY: AVX2 was detected. The input tables and separate accumulator
+                // each cover every lane of the selected prefix.
+                unsafe {
+                    pointwise_dot_acc_i32(
+                        actual.as_mut_ptr().cast(),
+                        l.as_ptr(),
+                        r.as_ptr(),
+                        count,
+                        len,
+                        prime.p,
+                        prime.pinv,
+                    );
+                }
+                for i in 0..len {
+                    let sum: i64 = (0..count)
+                        .map(|j| i64::from(lhs[j][i].raw()) * i64::from(rhs[j][i].raw()))
+                        .sum();
+                    let t = (sum as i32).wrapping_mul(prime.pinv);
+                    let batch = prime.reduce_range(MontCoeff::from_raw(
+                        ((sum - i64::from(t) * i64::from(prime.p)) >> 32) as i32,
+                    ));
+                    assert_eq!(
+                        actual[i],
+                        prime.reduce_range(MontCoeff::from_raw(initial[i].raw() + batch.raw()))
+                    );
+                }
+                assert_eq!(actual[len..], initial[len..]);
+            }
+        }
+    }
 }

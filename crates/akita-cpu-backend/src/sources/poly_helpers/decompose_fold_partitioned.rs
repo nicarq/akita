@@ -66,7 +66,17 @@ fn prepare_challenge<const D: usize>(
     window_span: Option<I8DigitSpan>,
     challenge: &SparseChallenge,
 ) -> ChallengePlan<D> {
-    if should_use_rotated_challenge::<D>(challenge) {
+    let use_narrow_windows = cfg!(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    )) && window_span.is_some()
+        && digit_abs_bound <= 64
+        && challenge
+            .coeffs
+            .iter()
+            .all(|c| matches!(c, -2 | -1 | 1 | 2));
+    if should_use_rotated_challenge::<D>(challenge) && !use_narrow_windows {
         let mut rotated = Box::new([[0i16; D]; D]);
         fill_rotated_challenge::<D>(rotated.as_mut(), challenge);
         return ChallengePlan::Wide(WidePlan::Rotated(rotated));

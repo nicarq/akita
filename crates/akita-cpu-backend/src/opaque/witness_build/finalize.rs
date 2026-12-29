@@ -454,7 +454,6 @@ fn build_witness_unit<F: Field + CanonicalEncoding>(
 ///
 /// Returns an error if the ring-relation witness is missing prover-side data.
 #[tracing::instrument(skip_all, name = "cpu_recursive_witness_build")]
-#[allow(clippy::too_many_arguments)]
 #[inline(never)]
 pub(crate) fn cpu_recursive_witness_build<F, O, B>(
     instance: &RingRelationInstance<F>,
@@ -620,6 +619,11 @@ where
     }
     let witness_layout = instance.segment_layout(lp, None)?;
 
+    let known_balanced_log_basis = lp.witness_log_basis();
+    let packed_width = u8::try_from(known_balanced_log_basis).map_err(|_| {
+        AkitaError::Internal("recursive witness basis does not fit i8 storage".into())
+    })?;
+
     // Relation quotient `r`: each group owns a native consistency/A/B
     // block, while the level owns the shared D tail. One trailing witness
     // segment carries all quotient rows in canonical relation order.
@@ -650,16 +654,6 @@ where
         }
     };
 
-    // Every segment of the generated witness is balanced, but grouped roots
-    // may mix decomposition bases. Z and the quotient tail use the opening
-    // basis, E uses the opening basis, and T uses the outer basis. The inner
-    // basis controls how many Z planes exist; it is not the basis used to
-    // decompose their coefficients. The whole-buffer certificate and physical
-    // packed width therefore use the widest basis that emits coefficients.
-    let known_balanced_log_basis = lp.witness_log_basis();
-    let packed_width = u8::try_from(known_balanced_log_basis).map_err(|_| {
-        AkitaError::Internal("recursive witness basis does not fit i8 storage".into())
-    })?;
     let mut out = {
         let _span = tracing::info_span!("ring_switch_allocate_output").entered();
         CpuRecursiveWitnessBuilder::new(witness_layout.live_coeff_len(), packed_width)?
