@@ -162,7 +162,9 @@ impl<F: Field> FieldRunPoly<F> {
 
     /// This polynomial on the GPU, or `None` if it does not look up P64 columns.
     #[cfg(akita_cuda)]
-    pub(crate) fn gpu_cells(&self) -> Result<Option<crate::sources::dense::GpuCells<'_>>, AkitaError>
+    pub(crate) fn gpu_cells(
+        &self,
+    ) -> Result<Option<crate::sources::dense::GpuCells<'_>>, AkitaError>
     where
         F: CanonicalEncoding,
     {

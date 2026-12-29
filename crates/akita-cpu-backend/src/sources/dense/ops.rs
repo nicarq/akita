@@ -43,11 +43,7 @@ where
     ) -> Result<Vec<DecomposeFoldWitness>, AkitaError> {
         validate_digit_shape(num_digits, log_basis)?;
         #[cfg(akita_cuda)]
-        if let Some(cells) = gpu_kernels
-            .then(|| self.gpu_cells())
-            .transpose()?
-            .flatten()
-        {
+        if let Some(cells) = gpu_kernels.then(|| self.gpu_cells()).transpose()?.flatten() {
             let shape = DigitShape {
                 num_digits,
                 log_basis,

@@ -20,9 +20,6 @@ mod exact_i16;
 mod exact_i16_tests;
 pub(crate) mod extension_opening_reduction;
 pub(crate) mod field_reduction;
-#[cfg(test)]
-mod kernel_tests;
-mod matrix_columns;
 #[cfg(akita_cuda)]
 mod gpu_commit;
 #[cfg(akita_gpu)]
@@ -32,6 +29,9 @@ pub(crate) mod gpu_packed;
 #[cfg(all(akita_gpu, test))]
 #[path = "../../tests/unit/gpu_recursive_commit.rs"]
 mod gpu_packed_tests;
+#[cfg(test)]
+mod kernel_tests;
+mod matrix_columns;
 mod prepared;
 #[cfg(test)]
 mod prepared_tests;

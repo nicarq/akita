@@ -29,11 +29,11 @@ mod prepared_artifact;
 
 #[cfg(test)]
 use exact::ifma52_cache_enabled;
-pub use exact::{ntt_cache_requires_exactness_tail, prepare_i32_limb_cache};
 use exact::{
     base_exact_cache_plan, ifma52_cache_enabled_for_ring_dimension, prepare_exact_ntt_cache,
     prover_exact_cache_plan,
 };
+pub use exact::{ntt_cache_requires_exactness_tail, prepare_i32_limb_cache};
 use limbs::PreparedLimbMatrix;
 pub use prepared_artifact::{
     build_riscv64_scalar_q128_cache_artifact, decode_riscv64_scalar_q128_cache,

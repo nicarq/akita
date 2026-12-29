@@ -406,9 +406,7 @@ impl FixedFoldNtt {
         let spectra = self.spectra.as_deref();
         if D != RING_D
             || (spectra.is_none()
-                && (!cfg!(akita_gpu)
-                    || !gpu_kernels
-                    || raw_words.is_none_or(FoldWords::is_empty)))
+                && (!cfg!(akita_gpu) || !gpu_kernels || raw_words.is_none_or(FoldWords::is_empty)))
         {
             return Ok(None);
         }
