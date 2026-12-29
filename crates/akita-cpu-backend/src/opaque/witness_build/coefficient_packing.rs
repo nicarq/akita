@@ -17,7 +17,7 @@ use akita_types::DigitBlocks;
 use jolt_field::{CanonicalEncoding, Field};
 
 /// Fold one group's canonical partials with its single sampled subring challenge batch.
-pub(crate) fn fold_coefficient_packing_group<F: Field + jolt_field::Ring>(
+pub(crate) fn fold_coefficient_packing_group<F: Field + jolt_field::Ring + 'static>(
     geometry: SubringCoefficientPackingGeometry,
     partials_by_claim: &[SubringCoefficientPackingPartials<F>],
     challenges: &Challenges,
@@ -242,7 +242,8 @@ pub(crate) fn materialize_coefficient_packing_d_input<
                 let plane_end = plane_start.checked_add(num_digits_open).ok_or_else(|| {
                     AkitaError::Internal("coefficient packing digit plane end overflow".into())
                 })?;
-                ring.balanced_decompose_pow2_i8_into_with_params(
+                crate::sources::block_digits::write_balanced_planes(
+                    ring.coefficients(),
                     typed_planes
                         .get_mut(plane_start..plane_end)
                         .ok_or_else(|| {

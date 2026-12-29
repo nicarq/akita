@@ -306,7 +306,10 @@ impl<F: Field + CanonicalEncoding> DensePoly<F> {
             super::is_p64::<F>()
                 && !output.is_empty()
                 && weights.len().checked_mul(output.len()) == Some(words.len())
-                && weights.iter().flatten().all(|&weight| weight < u64::MAX - 58)
+                && weights
+                    .iter()
+                    .flatten()
+                    .all(|&weight| weight < u64::MAX - 58)
         }) {
             let cells = self.gpu.words(words, self.nonzero_coeff_len)?;
             cells.weighted_rows_into(weights, output)?;
@@ -556,6 +559,19 @@ impl<F: Field + CanonicalEncoding> DensePoly<F> {
         let cache_bytes = num_rings
             .checked_mul(num_digits)?
             .checked_mul(size_of::<[i8; D]>())?;
+
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        ))]
+        if D == 1024
+            && log_basis == 8
+            && cache_bytes >= 8 * 1024 * 1024
+            && std::any::TypeId::of::<F>() == std::any::TypeId::of::<jolt_field::Prime64Offset59>()
+        {
+            return None;
+        }
 
         let _span = tracing::info_span!(
             "dense_digit_cache_build",

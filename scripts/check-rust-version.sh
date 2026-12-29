@@ -18,7 +18,7 @@ status=0
 check_workspace() {
   local dir="$1"
   local manifest="${dir}/Cargo.toml"
-  local toolchain="${dir}/rust-toolchain.toml"
+  local toolchain="${2:-${dir}/rust-toolchain.toml}"
   local declared channel
 
   declared="$(awk '
@@ -37,6 +37,7 @@ check_workspace() {
 }
 
 check_workspace .
+check_workspace crates/akita-cuda/kernels rust-toolchain.toml
 check_workspace profile/akita-recursion
 
 # Every member package must inherit the workspace value: an explicit version
@@ -46,11 +47,15 @@ while IFS= read -r manifest; do
   case "${manifest}" in
     Cargo.toml | profile/akita-recursion/Cargo.toml | fuzz/*) continue ;;
   esac
-  grep -q '^\[package\]' "${manifest}" || continue
-  if grep -Eq '^rust-version *= *"' "${manifest}"; then
+  package="$(awk '
+    /^\[/ { in_pkg = ($0 == "[package]") }
+    in_pkg { print }
+  ' "${manifest}")"
+  [ -n "${package}" ] || continue
+  if grep -Eq '^rust-version *= *"' <<< "${package}"; then
     echo "${manifest}: replace the explicit rust-version with rust-version.workspace = true" >&2
     status=1
-  elif ! grep -Eq '^rust-version(\.workspace *= *true| *= *\{ *workspace *= *true *\})' "${manifest}"; then
+  elif ! grep -Eq '^rust-version(\.workspace *= *true| *= *\{ *workspace *= *true *\})' <<< "${package}"; then
     echo "${manifest}: missing rust-version.workspace = true" >&2
     status=1
   fi

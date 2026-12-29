@@ -2,9 +2,9 @@
 use super::workspace_fits;
 #[cfg(akita_cuda)]
 use super::DeviceKey;
-use super::{run, LookupShape, DIGIT_BOUND, ROWS};
 #[cfg(akita_fold_metal)]
 use super::LIMBS;
+use super::{run, LookupShape, DIGIT_BOUND, ROWS};
 use crate::gpu::fault;
 use akita_error::AkitaError;
 use akita_params::FlatMatrix;

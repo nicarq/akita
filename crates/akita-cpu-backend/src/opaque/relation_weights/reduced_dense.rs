@@ -51,7 +51,7 @@ enum PositionMultiplierKernels<'a, F, E> {
 impl<F, E> PositionMultiplierKernels<'_, F, E>
 where
     F: Field,
-    E: Field + ExtField<F>,
+    E: Field + ExtField<F> + 'static,
 {
     fn add_scaled(
         &self,
@@ -118,8 +118,10 @@ where
                         "prepared subfield opening ring count mismatch".into(),
                     ));
                 }
-                let kernels = rings
-                    .iter()
+                let positions = cfg_iter!(rings);
+                #[cfg(feature = "parallel")]
+                let positions = positions.with_min_len(16);
+                let kernels = positions
                     .map(|ring| residue_point.kernel(ring.coefficients()))
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(PositionMultiplierKernels::Subfield(kernels))
@@ -128,7 +130,7 @@ where
     }
 }
 
-fn add_scaled_kernel<E: Field>(
+fn add_scaled_kernel<E: Field + 'static>(
     destination: &mut LaneWindow<'_, E>,
     physical_start: usize,
     kernel: &[E],
@@ -147,9 +149,7 @@ fn add_scaled_kernel<E: Field>(
             *weight -= coefficient;
         }
     } else {
-        for (weight, &coefficient) in destination.iter_mut().zip(kernel) {
-            *weight += scale * coefficient;
-        }
+        crate::opaque::sumcheck::bind::add_scaled(destination, kernel, scale);
     }
     Ok(())
 }
@@ -163,7 +163,7 @@ struct ReducedEtSink<'w, 'a, E> {
     b_setup_kernels: &'a SetupColumnValues<E>,
 }
 
-impl<E: Field> EtWeightSink<E> for ReducedEtSink<'_, '_, E> {
+impl<E: Field + 'static> EtWeightSink<E> for ReducedEtSink<'_, '_, E> {
     fn add_e(
         &mut self,
         physical_start: usize,
@@ -239,7 +239,7 @@ struct ReducedZSink<'w, 'a, F, E> {
 impl<F, E> ZWeightSink<E> for ReducedZSink<'_, '_, F, E>
 where
     F: Field,
-    E: Field + ExtField<F>,
+    E: Field + ExtField<F> + 'static,
 {
     fn add_z(
         &mut self,
@@ -280,7 +280,7 @@ pub(crate) fn build_reduced_dense_relation_weights<F, E>(
 ) -> Result<crate::opaque::RelationWeightDescription<E>, AkitaError>
 where
     F: Field + CanonicalEncoding,
-    E: FpExtEncoding<F> + ExtField<F> + MulBaseUnreduced<F>,
+    E: FpExtEncoding<F> + ExtField<F> + MulBaseUnreduced<F> + 'static,
 {
     let opening_batch = instance.opening_batch();
     let compilation = {
@@ -321,26 +321,28 @@ where
                 .map(|index| sparse_challenge_kernel::<F, E>(challenges, index, &a_residue_point))
                 .collect::<Result<Vec<_>, _>>()?
         };
-        let d_setup_kernels = {
-            let _span = tracing::info_span!("reduced_d_setup_kernels").entered();
-            contract_setup_residue_columns(
-                &setup_sources.d,
-                group_plan.rows.d_setup_range.clone(),
-                &compilation.plan.d_row_weights,
-                1,
-                &d_residue_point,
-            )?
-        };
-        let b_setup_kernels = {
-            let _span = tracing::info_span!("reduced_b_setup_kernels").entered();
-            contract_setup_residue_columns(
-                &group_setup.b,
-                0..group_plan.witness.b_width,
-                &group_plan.rows.b_setup_row_weights,
-                group_plan.witness.slice_count,
-                &b_residue_point,
-            )?
-        };
+        let (d_setup_kernels, b_setup_kernels) = independent_weights(
+            || {
+                let _span = tracing::info_span!("reduced_d_setup_kernels").entered();
+                contract_setup_residue_columns(
+                    &setup_sources.d,
+                    group_plan.rows.d_setup_range.clone(),
+                    &compilation.plan.d_row_weights,
+                    1,
+                    &d_residue_point,
+                )
+            },
+            || {
+                let _span = tracing::info_span!("reduced_b_setup_kernels").entered();
+                contract_setup_residue_columns(
+                    &group_setup.b,
+                    0..group_plan.witness.b_width,
+                    &group_plan.rows.b_setup_row_weights,
+                    group_plan.witness.slice_count,
+                    &b_residue_point,
+                )
+            },
+        )?;
 
         {
             let _span = tracing::info_span!("reduced_et_scatter").entered();
@@ -367,24 +369,27 @@ where
         drop(d_setup_kernels);
         drop(b_setup_kernels);
 
-        let opening_kernels = {
-            let _span = tracing::info_span!("reduced_opening_kernels").entered();
-            position_multiplier_kernels::<F, E>(
-                ring_multiplier_point,
-                group_plan.witness.num_positions,
-                &a_residue_point,
-            )?
-        };
-        let a_setup_kernels = {
-            let _span = tracing::info_span!("reduced_a_setup_kernels").entered();
-            contract_setup_residue_columns(
-                &group_setup.a,
-                0..group_plan.witness.inner_width,
-                &group_plan.rows.a_setup_row_weights,
-                1,
-                &a_residue_point,
-            )?
-        };
+        let (opening_kernels, a_setup_kernels) = independent_weights(
+            || {
+                let _span = tracing::info_span!("reduced_opening_kernels").entered();
+                position_multiplier_kernels::<F, E>(
+                    ring_multiplier_point,
+                    group_plan.witness.num_positions,
+                    &a_residue_point,
+                )
+            },
+            || {
+                let _span = tracing::info_span!("reduced_a_setup_kernels").entered();
+                contract_setup_residue_columns(
+                    &group_setup.a,
+                    0..group_plan.witness.inner_width,
+                    &group_plan.rows.a_setup_row_weights,
+                    1,
+                    &a_residue_point,
+                )
+            },
+        )?;
+
         {
             let _span = tracing::info_span!("reduced_z_scatter").entered();
             let tasks = group_plan.z_scatter_tasks(&compilation.witness_layout, &mut dense, 1)?;

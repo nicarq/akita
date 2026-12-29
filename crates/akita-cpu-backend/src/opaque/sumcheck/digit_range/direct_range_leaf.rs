@@ -173,6 +173,7 @@ pub struct LowBasisRangeCheckProver<E: Field> {
     pub(super) gpu_kernels: bool,
     split_eq: GruenSplitEq<E>,
     range_poly: RangePoly,
+    live_kernels: Option<live_prefix::LiveKernels<E>>,
     live_x_cols: usize,
     col_bits: usize,
     num_vars: usize,
@@ -182,19 +183,19 @@ pub struct LowBasisRangeCheckProver<E: Field> {
     rounds_completed: usize,
 }
 
-mod live_prefix;
 #[cfg(akita_gpu)]
 mod gpu;
+mod live_prefix;
 mod octet_prefix;
 mod prefix_cache;
 mod rounds;
 mod state;
 
-#[cfg(test)]
-mod kernel_tests;
 #[cfg(all(test, akita_gpu))]
 #[path = "direct_range_leaf/tests/gpu.rs"]
 mod gpu_tests;
+#[cfg(test)]
+mod kernel_tests;
 #[cfg(test)]
 #[path = "direct_range_leaf/tests/page_boundaries.rs"]
 mod page_boundary_tests;

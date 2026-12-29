@@ -90,6 +90,28 @@ impl<E: Field + Unreduced, const SKIP_LINEAR: bool> ProductNorm<E, SKIP_LINEAR> 
         self.0[2].add(e_in, dw.square());
     }
 
+    #[inline]
+    pub(super) fn block(pairs: &[[E; 2]], weights: &[E]) -> Option<[E; 3]>
+    where
+        E: 'static,
+    {
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon"
+        ))]
+        if SKIP_LINEAR
+            && (16..=4096).contains(&pairs.len())
+            && crate::opaque::p64::weighted::supports::<E>()
+        {
+            let [constant, _, quadratic, _] =
+                crate::opaque::p64::weighted::terms::<_, false>(pairs, weights);
+            return Some([constant, E::zero(), quadratic]);
+        }
+        let _ = (pairs, weights);
+        None
+    }
+
     #[inline(always)]
     pub(super) fn reduce(self) -> [E; 3] {
         self.0.map(ProductSum::finish)

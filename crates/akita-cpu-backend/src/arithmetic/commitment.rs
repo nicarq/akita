@@ -246,6 +246,14 @@ impl<F: Field, E> CpuBackend<F, E> {
             params: &params,
             basis: SignedDigitBasis::new(shape.log_basis)?,
         };
+        let skip_zero_planes = cfg!(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        )) && D == 1024
+            && plan.n_a == 1
+            && shape.num_digits == 8
+            && shape.log_basis == 8;
         self.commit_rows(
             prepared,
             plan.n_a,
@@ -254,7 +262,7 @@ impl<F: Field, E> CpuBackend<F, E> {
             &block_ranges,
             shape,
             signed_digit_kernel,
-            false,
+            skip_zero_planes,
             I8CommitPolicy::Dense,
         )
     }

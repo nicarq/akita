@@ -235,7 +235,12 @@ fn neon_pointwise_mul_acc_i32_handles_scalar_tail() {
 
 #[test]
 fn neon_pointwise_dot_acc_i32_matches_scalar() {
-    const D: usize = 19;
+    check_pointwise_dot::<19>();
+    check_pointwise_dot::<128>();
+    check_pointwise_dot::<1024>();
+}
+
+fn check_pointwise_dot<const D: usize>() {
     for raw_prime in Q128_RAW_PRIMES {
         let prime = NttPrime::compute(raw_prime);
         let edge_values = [
@@ -290,7 +295,11 @@ fn neon_pointwise_dot_acc_i32_matches_scalar() {
                     expected[i] = prime.reduce_range(sum);
                 }
             }
-            assert_eq!(actual, expected, "prime={raw_prime}, count={count}");
+            let vector_lanes = D / 4 * 4;
+            for lane in &mut expected[..vector_lanes] {
+                *lane = prime.normalize(*lane);
+            }
+            assert_eq!(actual, expected, "prime={raw_prime}, count={count}, D={D}");
         }
     }
 }
@@ -558,4 +567,42 @@ fn neon_pointwise_mul_acc_i16_matches_scalar() {
     assert_neon_pointwise_mul_acc_i16_matches_scalar::<2>();
     assert_neon_pointwise_mul_acc_i16_matches_scalar::<6>();
     assert_neon_pointwise_mul_acc_i16_matches_scalar::<64>();
+}
+
+#[test]
+fn cyclic_i8_head_matches_all_scalar_stages() {
+    const D: usize = 128;
+    for prime in crate::ntt::tables::Q64_PRIMES
+        .into_iter()
+        .chain(Q128_RAW_PRIMES.map(NttPrime::compute))
+    {
+        let tw = NttTwiddles::<i32, D>::compute(prime);
+        for seed in 0..32 {
+            let digits = std::array::from_fn(|i| match seed {
+                0 => i8::MIN,
+                1 => i8::MAX,
+                2..=5 => {
+                    if i == 32 * (seed - 2) {
+                        1
+                    } else {
+                        0
+                    }
+                }
+                _ => (i * seed * 67 + i / 11 + seed) as i8,
+            });
+            let mut actual = [MontCoeff::from_raw(0); D];
+            // SAFETY: The input and output are disjoint arrays of degree 128
+            // and the twiddle table was computed from the same prime.
+            unsafe { forward_ntt_cyclic_i8_i32(&mut actual, &digits, prime, &tw) };
+            let mut expected = std::array::from_fn(|i| prime.from_canonical(i32::from(digits[i])));
+            scalar_forward_ntt_cyclic(&mut expected, prime, &tw, NttKernelPlan::SCALAR);
+            for i in 0..D {
+                assert!((0..prime.p).contains(&actual[i].raw()));
+                assert_eq!(
+                    prime.to_canonical(actual[i]),
+                    prime.to_canonical(expected[i])
+                );
+            }
+        }
+    }
 }

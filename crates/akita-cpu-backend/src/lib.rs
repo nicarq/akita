@@ -7,8 +7,8 @@
 pub(crate) mod arithmetic;
 mod cache;
 pub(crate) mod commitment;
-pub(crate) mod kernels;
 mod gpu;
+pub(crate) mod kernels;
 pub(crate) mod opaque;
 mod portable_witness;
 pub(crate) mod setup;

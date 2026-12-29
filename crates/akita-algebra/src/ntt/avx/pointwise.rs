@@ -64,6 +64,27 @@ unsafe fn pointwise_dot_acc_i32_count<const COUNT: usize>(
     debug_assert!(COUNT > 0 && COUNT <= I32_LAZY_DOT_BATCH);
     let p_v = _mm256_set1_epi32(p);
     let pinv_v = _mm256_set1_epi32(pinv);
+    #[cfg(target_arch = "x86_64")]
+    if d >= 64 && d.is_multiple_of(16) {
+        // SAFETY: AVX2 is enabled. Each iteration reads sixteen coefficients from
+        // each of COUNT input pairs and updates the same sixteen accumulator slots.
+        // The caller guarantees valid non-aliasing ranges. Both product sums fit
+        // i64 under the six-product bound. All scratch registers are declared.
+        unsafe {
+            core::arch::asm!(
+                include_str!("dot.s"),
+                lhs = in(reg) lhs, rhs = in(reg) rhs, acc = in(reg) acc,
+                count = const COUNT, d = in(reg) d, index = inout(reg) 0usize => _,
+                left = out(reg) _, right = out(reg) _,
+                in("ymm13") _mm256_add_epi32(p_v, p_v),
+                in("ymm14") p_v, in("ymm15") pinv_v,
+                out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _,
+                out("ymm4") _, out("ymm5") _, out("ymm6") _, out("ymm7") _,
+                options(nostack)
+            );
+        }
+        return;
+    }
     let mut i = 0;
     while i + 8 <= d {
         let mut even_sum = _mm256_setzero_si256();

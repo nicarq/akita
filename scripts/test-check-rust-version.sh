@@ -8,10 +8,11 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "${tmp}"' EXIT
 failures=0
 
-# Build a minimal repository with both workspaces and one member in each.
 make_repo() {
   local root="$1"
   mkdir -p "${root}/crates/a/src" "${root}/profile/akita-recursion/b/src"
+  mkdir -p "${root}/crates/akita-cuda/kernels"
+  printf '[package]\nname = "kernels"\nrust-version.workspace = true\n[workspace.package]\nrust-version = "1.99.1"\n' > "${root}/crates/akita-cuda/kernels/Cargo.toml"
   for ws in "${root}" "${root}/profile/akita-recursion"; do
     printf '[workspace.package]\nrust-version = "1.99.1"\n' > "${ws}/Cargo.toml"
     printf '[toolchain]\nchannel = "1.99.1"\n' > "${ws}/rust-toolchain.toml"
@@ -36,6 +37,8 @@ expect() {
 }
 
 expect inherited pass ':'
+expect kernel_workspace_mismatch fail 'sed -i.bak "s/1.99.1/1.95/" crates/akita-cuda/kernels/Cargo.toml'
+expect kernel_missing_inheritance fail 'sed -i.bak "/rust-version.workspace/d" crates/akita-cuda/kernels/Cargo.toml'
 expect missing_inheritance fail 'sed -i.bak "/rust-version/d" profile/akita-recursion/b/Cargo.toml && rm profile/akita-recursion/b/Cargo.toml.bak'
 expect explicit_override fail 'sed -i.bak "s/rust-version.workspace = true/rust-version = \"1.95\"/" crates/a/Cargo.toml && rm crates/a/Cargo.toml.bak'
 expect workspace_mismatch fail 'sed -i.bak "s/1.99.1/1.95/" Cargo.toml && rm Cargo.toml.bak'

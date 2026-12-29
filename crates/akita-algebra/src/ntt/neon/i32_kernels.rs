@@ -600,6 +600,30 @@ pub(crate) unsafe fn forward_ntt_cyclic_i8_i32<const D: usize>(
     prime: NttPrime<i32>,
     tw: &NttTwiddles<i32, D>,
 ) {
+    #[cfg(all(target_feature = "neon", target_endian = "little"))]
+    if D == 128 {
+        let m = Modulus::new(prime.p);
+        let first = &tw.barrett.cyclic_digits;
+        let w = &tw.barrett.fwd;
+        let scale = Multiplier::broadcast(first, 0);
+        // SAFETY: Four tiles consume eight digits in each of four 32-byte
+        // quarters and write the corresponding 32 words per tile. The two
+        // tables cover indices 64..128 and 31..63 respectively.
+        core::arch::asm!(include_str!("i32_kernels/cyclic.s"),
+            inout("x0") a.as_mut_ptr()=>_,inout("x1") digits.as_ptr()=>_,
+            inout("x2") first.values[64..].as_ptr()=>_,inout("x3") first.quotients[64..].as_ptr()=>_,
+            inout("x4") w.values[31..].as_ptr()=>_,inout("x5") w.quotients[31..].as_ptr()=>_,
+            in("v26") scale.value, in("v27") scale.quotient, in("v28") m.p, in("v29") m.two_p,
+            out("x6") _,out("x7") _,out("x8") _,out("x9") _,out("x10") _,
+            out("v0") _,out("v1") _,out("v2") _,out("v3") _,
+            out("v4") _,out("v5") _,out("v6") _,out("v7") _,
+            out("v16") _,out("v17") _,out("v18") _,out("v19") _,
+            out("v20") _,out("v21") _,out("v22") _,out("v23") _,out("v31") _,
+            options(nostack)
+        );
+        forward_dif_stages::<D>(a.as_mut_ptr().cast(), w, m, D / 8, false);
+        return;
+    }
     forward_ntt_small_i32::<_, D, false>(a, digits, prime, tw, |ptr| load_i8x8(ptr));
 }
 
@@ -768,6 +792,28 @@ unsafe fn pointwise_dot_acc_i32_count<const COUNT: usize>(
     p: i32,
     pinv: i32,
 ) {
+    #[cfg(all(target_feature = "neon", target_endian = "little"))]
+    if matches!(COUNT, 5 | 6) && d >= 64 && d.is_multiple_of(8) {
+        let modulus = Modulus::new(p);
+        // SAFETY: The caller supplies COUNT readable pointers on each side
+        // and a disjoint writable accumulator. Each iteration consumes eight
+        // i32s per pointer and updates eight of the d accumulator entries.
+        core::arch::asm!(
+            include_str!("i32_kernels/dot.s"), terms=const COUNT,
+            inout("x0") acc=>_, in("x1") lhs, in("x2") rhs, inout("x3") d/8=>_,
+            in("v20") modulus.p, in("v21") vdupq_n_s32(pinv),
+            in("v22") modulus.reciprocal, in("v23") modulus.two_p,
+            out("x4") _,out("x5") _,out("x6") _,out("x7") _,
+            out("x8") _,out("x9") _,out("x10") _,out("x11") _,
+            out("x12") _,out("x13") _,out("x14") _,out("x15") _,
+            out("v0") _,out("v1") _,out("v2") _,out("v3") _,
+            out("v4") _,out("v5") _,out("v6") _,
+            out("v16") _,out("v17") _,out("v18") _,out("v19") _,
+            out("v24") _,out("v25") _,
+            options(nostack)
+        );
+        return;
+    }
     let lhs: [*const i32; COUNT] = core::array::from_fn(|product| *lhs.add(product));
     let rhs: [*const i32; COUNT] = core::array::from_fn(|product| *rhs.add(product));
     let m = Modulus::new(p);

@@ -517,9 +517,8 @@ impl<E: Field + Ring + Fold + Unreduced + 'static> EqFactoredSumcheckInstancePro
                 domain_len = table.domain_len(),
             )
             .entered();
-            let fold_context = E::precompute(challenge);
             table
-                .fold_in_place(|left, right| E::fold_one(&fold_context, left, right))
+                .bind(challenge)
                 .expect("validated exact-prefix range-image state can fold");
         }
         self.rounds_completed += 1;

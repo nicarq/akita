@@ -36,7 +36,7 @@ fn class_tiles_match_pair_histograms_for_repeated_and_mixed_blocks() {
     let mut actual = [
         vec![E::zero(); 10],
         vec![E::zero(); 10],
-        vec![E::zero(); 2 * offset as usize + 1],
+        vec![E::zero(); offset as usize + 1],
     ];
     let mut expected = actual.clone();
     let [even, odd, delta] = &mut actual;
@@ -54,16 +54,21 @@ fn class_tiles_match_pair_histograms_for_repeated_and_mixed_blocks() {
         let weight = low[pos % low.len()] * high[pos / low.len()];
         expected[0][a] += weight;
         expected[1][b] += weight;
-        expected[2][(offset + code[b] - code[a]) as usize] += weight;
+        let forward = offset + code[b] - code[a];
+        let reverse = offset + code[a] - code[b];
+        expected[2][forward.min(reverse) as usize] += weight;
     }
     assert_eq!(actual, expected);
 }
 
 #[test]
 fn packed_zero_lanes_preserve_fold_inputs_and_relation_moments() {
+    check_packed_lanes::<64>();
+    check_packed_lanes::<128>();
+}
+fn check_packed_lanes<const COEFF: usize>() {
     type E = Ext2<Prime64Offset59>;
     const LANES: usize = 784;
-    const COEFF: usize = 128;
     const CLASS: usize = 4096;
     const DELTA: usize = 15usize.pow(4);
     let witness = PackedSignedDigits::from_i8_digits(
@@ -125,7 +130,7 @@ fn packed_zero_lanes_preserve_fold_inputs_and_relation_moments() {
         class_count: CLASS,
         delta_code: &delta_code,
         delta_offset: (DELTA / 2) as i32,
-        delta_count: DELTA,
+        delta_count: DELTA.div_ceil(2),
     };
     let mut expected_classes = vec![0; (LANES - 5) * COEFF / 4];
     let expected = scan_lanes::<E, 3>(&base, 5, Some(&mut expected_classes), LANES - 5);
@@ -144,4 +149,47 @@ fn packed_zero_lanes_preserve_fold_inputs_and_relation_moments() {
         assert_eq!(output.odd_histogram, expected.odd_histogram);
         assert_eq!(output.delta_histogram, expected.delta_histogram);
     }
+}
+
+#[test]
+fn opposite_differences_preserve_the_full_signed_slope_square() {
+    type F = Prime64Offset59;
+    type E = Ext2<F>;
+    let mut signed = vec![E::zero(); 15usize.pow(4)];
+    let center = signed.len() / 2;
+    let mut half = vec![E::zero(); center + 1];
+    let code = [0, 1, 7, 1048, 16201, center as i32];
+    let mut even = [E::zero(); 6];
+    let mut odd = even;
+    for a in 0..6 {
+        for b in 0..6 {
+            let weight = E::new(
+                F::from_u64((a * 113 + b + 1) as u64),
+                -F::from_u64((a + b * 97) as u64),
+            );
+            add_paired_class(
+                &mut [&mut even, &mut odd, &mut half],
+                &code,
+                center as i32,
+                [a as u16, b as u16],
+                weight,
+            );
+            signed[(center as i32 + code[b] - code[a]) as usize] += weight;
+        }
+    }
+    let sum = |bins: &[E]| {
+        bins.iter()
+            .enumerate()
+            .map(|(mut index, &weight)| {
+                let mut slope = E::zero();
+                for r in [2, 5, 19, 79] {
+                    slope += E::new(F::from_u64(r), F::from_u64(r + 10))
+                        * E::from_i64((index % 15) as i64 - 7);
+                    index /= 15;
+                }
+                weight * slope * slope
+            })
+            .sum::<E>()
+    };
+    assert_eq!(sum(&half), sum(&signed));
 }

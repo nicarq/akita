@@ -19,11 +19,12 @@ impl QuadClasses {
         count: usize,
         gpu_kernels: bool,
     ) -> Result<Self, AkitaError> {
+        let gpu_kernels = gpu_kernels
+            && std::any::TypeId::of::<E>()
+                == std::any::TypeId::of::<jolt_field::Ext2<jolt_field::Prime64Offset59>>();
         #[cfg(akita_gpu)]
         if gpu_kernels
             && (1 << 20..=1 << 31).contains(&count)
-            && std::any::TypeId::of::<E>()
-                == std::any::TypeId::of::<jolt_field::Ext2<jolt_field::Prime64Offset59>>()
             && witness.encoded_bytes().len() * 2 == count * 3
         {
             return Ok(Self::Packed {
