@@ -85,6 +85,32 @@ pub trait SumcheckProverChannel<E> {
 
     /// Apply scheduled work and draw the challenge for `round`.
     fn round_challenge(&mut self, invocation: u32, round: u32) -> Result<E, AkitaError>;
+
+    /// Absorbs the input claim as a public value on a clear channel.
+    /// Extension seam: zero knowledge (akita#120). A masked claim is
+    /// already bound by the masked messages it derives from.
+    fn bind_input_claim<F>(&mut self, site: ProtocolSiteId, claim: &E) -> Result<(), AkitaError>
+    where
+        F: Field + CanonicalEncoding,
+        E: ExtField<F>,
+    {
+        public_extensions::<F, E, _>(self.state_mut(), site, slice::from_ref(claim))
+    }
+
+    /// Sends one round's coefficients.
+    ///
+    /// Extension seam: zero knowledge (akita#120). A masking channel masks them.
+    fn exchange_round_body<F>(
+        &mut self,
+        site: ProtocolSiteId,
+        coefficients: &mut [E],
+    ) -> Result<(), AkitaError>
+    where
+        F: Field + CanonicalEncoding,
+        E: ExtField<F>,
+    {
+        exchange_extension_group::<F, E, _>(self.state_mut(), site, coefficients)
+    }
 }
 
 /// Verifier-side operations required by the standard sumcheck driver.
@@ -129,7 +155,7 @@ where
     let degree_bound = shape.degree_bound();
     let mut claim = prover.input_claim();
     let claim_site = channel.sumcheck_site(invocation, 0, SumcheckRole::Claim);
-    public_extensions::<F, E, _>(channel.state_mut(), claim_site, slice::from_ref(&claim))?;
+    channel.bind_input_claim::<F>(claim_site, &claim)?;
 
     let mut challenges = Vec::with_capacity(num_rounds);
     for round in 0..num_rounds {
@@ -155,7 +181,7 @@ where
         }
         coefficients.resize(degree_bound, E::zero());
         let body_site = channel.sumcheck_site(invocation, round_id, SumcheckRole::RoundBody);
-        exchange_extension_group::<F, E, _>(channel.state_mut(), body_site, &mut coefficients)?;
+        channel.exchange_round_body::<F>(body_site, &mut coefficients)?;
         let compressed = CompressedPoly::new(coefficients);
         let challenge = channel.round_challenge(invocation, round_id)?;
         claim = compressed.eval_from_hint(&claim, &challenge);
@@ -244,7 +270,7 @@ where
     let degree_bound = shape.degree_bound();
     let mut claim = prover.input_claim();
     let claim_site = channel.sumcheck_site(invocation, 0, SumcheckRole::Claim);
-    public_extensions::<F, E, _>(channel.state_mut(), claim_site, slice::from_ref(&claim))?;
+    channel.bind_input_claim::<F>(claim_site, &claim)?;
     let mut challenges = Vec::with_capacity(num_rounds);
 
     for round in 0..num_rounds {
@@ -260,7 +286,7 @@ where
         }
         coefficients.resize(degree_bound, E::zero());
         let body_site = channel.sumcheck_site(invocation, round_id, SumcheckRole::RoundBody);
-        exchange_extension_group::<F, E, _>(channel.state_mut(), body_site, &mut coefficients)?;
+        channel.exchange_round_body::<F>(body_site, &mut coefficients)?;
         let poly = OmittedConstantPoly::new(coefficients);
         let challenge = channel.round_challenge(invocation, round_id)?;
         claim = advance_eq_factored_claim(claim, prover.current_tau(), &poly, challenge);
@@ -346,7 +372,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use akita_algebra::{poly::multilinear_eval, split_eq::GruenSplitEq};
+    use akita_algebra::{gruen_split_eq, poly::multilinear_eval, GruenSplitEqPolynomial};
     use akita_transcript::{
         ext_challenge, new_prover_channel, new_verifier_channel, send_field_group,
         SITE_FAMILY_SUMCHECK,
@@ -415,7 +441,7 @@ mod tests {
 
     struct OneRoundEq {
         tau: F,
-        split: GruenSplitEq<F>,
+        split: GruenSplitEqPolynomial<F>,
         coefficients: Vec<F>,
     }
 
@@ -423,7 +449,7 @@ mod tests {
         fn new(tau: F, coefficients: Vec<F>) -> Self {
             Self {
                 tau,
-                split: GruenSplitEq::new(&[tau]).unwrap(),
+                split: gruen_split_eq(&[tau], None).unwrap(),
                 coefficients,
             }
         }
@@ -451,7 +477,7 @@ mod tests {
         }
 
         fn current_tau(&self) -> F {
-            self.split.current_tau()
+            self.split.round().unwrap().coordinate()
         }
 
         fn compute_round_eq_factored(
@@ -463,7 +489,7 @@ mod tests {
         }
 
         fn ingest_challenge(&mut self, _round: usize, challenge: F) {
-            self.split.bind(challenge);
+            self.split.round_mut().unwrap().bind(challenge);
         }
     }
 
@@ -563,7 +589,7 @@ mod tests {
 
     struct TwoRoundEq {
         equality: [F; 2],
-        split: GruenSplitEq<F>,
+        split: GruenSplitEqPolynomial<F>,
         coefficients: [F; 4],
         first_challenge: Option<F>,
     }
@@ -572,7 +598,7 @@ mod tests {
         fn new(equality: [F; 2], coefficients: [F; 4]) -> Self {
             Self {
                 equality,
-                split: GruenSplitEq::new(&equality).unwrap(),
+                split: gruen_split_eq(&equality, None).unwrap(),
                 coefficients,
                 first_challenge: None,
             }
@@ -598,7 +624,7 @@ mod tests {
         }
 
         fn current_tau(&self) -> F {
-            self.split.current_tau()
+            self.split.round().unwrap().coordinate()
         }
 
         fn compute_round_eq_factored(&mut self, round: usize, _claim: F) -> OmittedConstantPoly<F> {
@@ -616,7 +642,7 @@ mod tests {
             if round == 0 {
                 self.first_challenge = Some(challenge);
             }
-            self.split.bind(challenge);
+            self.split.round_mut().unwrap().bind(challenge);
         }
     }
 

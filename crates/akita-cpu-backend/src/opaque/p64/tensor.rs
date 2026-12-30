@@ -1,5 +1,5 @@
 use super::{Prime64Offset59, TypeId, P64};
-use akita_algebra::SplitEqEvals;
+use akita_algebra::tensor_eq_table;
 use jolt_field::{ExtField, Field};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
@@ -15,15 +15,15 @@ pub(in crate::opaque) fn factors<F: Field + 'static, E: ExtField<F> + 'static>(
     {
         return None;
     }
-    let split = SplitEqEvals::new(point).ok()?;
+    let split = tensor_eq_table(point).ok()?;
     let mut out = vec![E::zero(); 1 << point.len()];
     let expand = |(row, dst): (usize, &mut [E])| {
-        let outer = split.e_out[row];
+        let outer = split.e_out()[row];
         let u = outer.base_coefficient(0);
         let v = outer.base_coefficient(1);
         let alpha = (E::one() - eta).mul_base(u) + eta.mul_base(v);
         let beta = (E::one() - eta).mul_base(v + v) + eta.mul_base(u);
-        let input = &split.e_in;
+        let input = split.e_in();
         assert!(!dst.is_empty() && input.len() == dst.len());
         const _: () = assert!(size_of::<P64>() == 16);
         // SAFETY: TypeId fixes E to P64. Each iteration loads one two-word input
@@ -42,11 +42,13 @@ pub(in crate::opaque) fn factors<F: Field + 'static, E: ExtField<F> + 'static>(
         }
     };
     #[cfg(feature = "parallel")]
-    out.par_chunks_mut(split.in_len())
+    out.par_chunks_mut(split.e_in().len())
         .enumerate()
         .for_each(expand);
     #[cfg(not(feature = "parallel"))]
-    out.chunks_mut(split.in_len()).enumerate().for_each(expand);
+    out.chunks_mut(split.e_in().len())
+        .enumerate()
+        .for_each(expand);
     Some(out)
 }
 
@@ -95,32 +97,32 @@ pub(in crate::opaque) fn opening<F: Field + 'static, E: ExtField<F> + 'static>(
     {
         return Ok(None);
     }
-    let split = SplitEqEvals::new(&point[1..])?;
-    if split.in_len() > 2048 {
+    let split = tensor_eq_table(&point[1..])?;
+    if split.e_in().len() > 2048 {
         return Ok(None);
     }
     let mut packed = vec![E::zero(); split.len()];
     let expand = |(i, dst): (usize, &mut [E])| -> Result<[E; 2], AkitaError> {
         let mut bytes = [0i8; 4096];
         let buf = &mut bytes[..2 * dst.len()];
-        let live = digits.decode_range(2 * i * split.in_len(), buf)?;
+        let live = digits.decode_range(2 * i * split.e_in().len(), buf)?;
         if live == 0 {
             return Ok([E::zero(); 2]);
         }
         let n = live.div_ceil(2);
-        let row = expand_row(&buf[..2 * n], &split.e_in[..n], &mut dst[..n]);
-        Ok(row.map(|v| v * split.e_out[i]))
+        let row = expand_row(&buf[..2 * n], &split.e_in()[..n], &mut dst[..n]);
+        Ok(row.map(|v| v * split.e_out()[i]))
     };
     let combine = |[a, b]: [E; 2], [c, d]: [E; 2]| [a + c, b + d];
     #[cfg(feature = "parallel")]
     let sums = packed
-        .par_chunks_mut(split.in_len())
+        .par_chunks_mut(split.e_in().len())
         .enumerate()
         .map(expand)
         .try_reduce(|| [E::zero(); 2], |a, b| Ok(combine(a, b)))?;
     #[cfg(not(feature = "parallel"))]
     let sums = packed
-        .chunks_mut(split.in_len())
+        .chunks_mut(split.e_in().len())
         .enumerate()
         .map(expand)
         .try_fold([E::zero(); 2], |a, b| b.map(|b| combine(a, b)))?;

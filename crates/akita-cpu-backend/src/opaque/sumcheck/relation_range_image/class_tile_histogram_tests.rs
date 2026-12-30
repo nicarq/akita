@@ -12,11 +12,9 @@ fn class_tiles_match_pair_histograms_for_repeated_and_mixed_blocks() {
             )
         })
         .collect();
-    let eq = GruenSplitEq::new(&points).unwrap();
-    let (low, high) = eq.remaining_eq_tables_after(2).unwrap();
-    let (tiles, common_high) = eq
-        .remaining_eq_tables_after(2 + HISTOGRAM_LOG_TILE)
-        .unwrap();
+    let eq = gruen_split_eq(&points, None).unwrap();
+    let (low, high) = eq.remaining_tables_after(2).unwrap();
+    let (tiles, common_high) = eq.remaining_tables_after(2 + HISTOGRAM_LOG_TILE).unwrap();
     assert_eq!(high, common_high);
     assert_eq!(low.len(), tiles.len() * HISTOGRAM_TILE);
     for (segment, &sum) in low.chunks_exact(HISTOGRAM_TILE).zip(tiles) {
@@ -102,11 +100,9 @@ fn check_packed_lanes<const COEFF: usize>() {
     )
     .unwrap();
     let point: Vec<_> = (1..=23).map(|i| E::from_u64(i * 37)).collect();
-    let eq = GruenSplitEq::new(&point).unwrap();
-    let (eq_low, eq_high) = eq.remaining_eq_tables_after(2).unwrap();
-    let (eq_tile, _) = eq
-        .remaining_eq_tables_after(2 + HISTOGRAM_LOG_TILE)
-        .unwrap();
+    let eq = gruen_split_eq(&point, None).unwrap();
+    let (eq_low, eq_high) = eq.remaining_tables_after(2).unwrap();
+    let (eq_tile, _) = eq.remaining_tables_after(2 + HISTOGRAM_LOG_TILE).unwrap();
     let delta_code: Vec<_> = (0..CLASS)
         .map(|i| {
             (0..4)

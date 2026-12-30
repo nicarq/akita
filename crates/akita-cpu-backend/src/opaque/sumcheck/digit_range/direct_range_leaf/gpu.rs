@@ -81,7 +81,7 @@ impl<E: Field + Ring + Unreduced> GpuQuartic<E> {
         digits: &PackedSignedDigits,
         quad_values: &[E],
         challenge: E,
-        eq: &GruenSplitEq<E>,
+        eq: &GruenSplitEqPolynomial<E>,
     ) -> Result<Self, AkitaError> {
         let low: Vec<E> = quad_values
             .iter()
@@ -123,9 +123,9 @@ impl<E: Field + Ring + Unreduced> GpuQuartic<E> {
         &mut self,
         round: usize,
         challenge: E,
-        eq: &GruenSplitEq<E>,
+        eq: &GruenSplitEqPolynomial<E>,
     ) -> Result<(), AkitaError> {
-        let (low, high) = eq.remaining_eq_tables();
+        let (low, high) = (eq.e_in_current(), eq.e_out_current());
         let mut sums = [E::zero(); 4];
         #[cfg(akita_cuda)]
         cuda("range-check round", |_| {
@@ -168,7 +168,7 @@ impl<E: Field + Ring + Unreduced> GpuQuartic<E> {
         mut self,
         round: usize,
         r: E,
-        eq: &GruenSplitEq<E>,
+        eq: &GruenSplitEqPolynomial<E>,
         cached: &mut Option<OmittedConstantPoly<E>>,
     ) -> Result<LowBasisRangeImageStorage<E>, AkitaError> {
         self.evaluate(round, r, eq)?;

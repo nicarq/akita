@@ -17,6 +17,7 @@ use rayon::prelude::*;
 enum SignedBlockStorage {
     I8(Arc<Vec<i8>>),
     I16(Vec<i16>),
+    I32(Vec<i32>),
     DecodedI8(Arc<dyn SignedBlockDecoder>),
 }
 
@@ -59,6 +60,13 @@ impl SignedBlockPoly {
         Ok(Self::new(SignedBlockStorage::I16(values), len, num_vars))
     }
 
+    /// Own signed thirty-two-bit coefficients, zero-extended past their length.
+    pub fn i32(values: Vec<i32>, num_vars: usize) -> Result<Self, AkitaError> {
+        let blocks = SignedBlocks::i32(&values, num_vars)?;
+        let len = blocks.len();
+        Ok(Self::new(SignedBlockStorage::I32(values), len, num_vars))
+    }
+
     /// Retain a deterministic decoder for `len` signed eight-bit coefficients.
     pub fn decoded_i8(
         decoder: Arc<dyn SignedBlockDecoder>,
@@ -88,6 +96,7 @@ impl SignedBlockPoly {
             values: match &self.storage {
                 SignedBlockStorage::I8(values) => SignedValues::I8(&values[..self.len]),
                 SignedBlockStorage::I16(values) => SignedValues::I16(values),
+                SignedBlockStorage::I32(values) => SignedValues::I32(values),
                 SignedBlockStorage::DecodedI8(decoder) => SignedValues::DecodedI8(decoder.as_ref()),
             },
             len: self.len,
@@ -115,6 +124,9 @@ impl SignedBlockPoly {
                     .for_each(|&value| visit(i64::from(value)));
             }
             SignedBlockStorage::I16(values) => {
+                values.iter().for_each(|&value| visit(i64::from(value)));
+            }
+            SignedBlockStorage::I32(values) => {
                 values.iter().for_each(|&value| visit(i64::from(value)));
             }
             SignedBlockStorage::DecodedI8(decoder) => {
@@ -275,6 +287,7 @@ impl<F: Field> SourceCoefficients<F> for SignedBlockPoly {
         match &self.storage {
             SignedBlockStorage::I8(values) => convert(&values[..self.len], live),
             SignedBlockStorage::I16(values) => convert(values, live),
+            SignedBlockStorage::I32(values) => convert(values, live),
             SignedBlockStorage::DecodedI8(decoder) => {
                 let chunk = |(index, out): (usize, &mut [F])| {
                     let mut buffer = [0i8; CONVERT_CHUNK];

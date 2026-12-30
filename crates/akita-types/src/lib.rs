@@ -13,6 +13,7 @@ pub mod setup_contribution;
 mod stage1_sites;
 mod stage2_sites;
 mod stage3_sites;
+mod stage_checks;
 mod subring_coefficient_packing;
 pub mod trace_weight;
 mod transcript_grinding;
@@ -26,7 +27,7 @@ pub use field_reduction::{
     embed_ring_subfield_vector, embed_subfield, pack_tensor_base_lift_i8_digits, psi_embed,
     recover_ring_subfield_inner_product, trace_h, FpExtEncoding, SubfieldParams,
 };
-pub use fold_sites::FoldSite;
+pub use fold_sites::{bind_fold_openings, FoldSite};
 pub use instance_descriptor::{
     digest_effective_schedule, digest_serializable, setup_seed_digest, AkitaInstanceDescriptor,
     AlgebraSection, CallSection, PlanSection, ProtocolFeatureSet, SetupSection,
@@ -95,6 +96,7 @@ pub use setup_contribution::{
 pub use stage1_sites::{stage1_child_claims, stage1_range_image};
 pub use stage2_sites::stage2_w_eval;
 pub use stage3_sites::{stage3_claim, stage3_prefix_eval, stage3_public_slot};
+pub use stage_checks::{check_range_leaf, check_stage2_oracle, RangeLeaf, Stage2OracleWeights};
 pub use subring_coefficient_packing::{
     PreparedSubringCoefficientPackingPoint, SubringCoefficientPackingTables,
 };
@@ -103,10 +105,11 @@ pub use trace_weight::{
     EvaluationTraceGroupParameters, EvaluationTraceInputs,
 };
 pub use transcript_grinding::{
-    GrindingReplay, GrindingSumcheckVerifier, PendingEof, ProofAcceptance, VerifierGrinding,
+    FoldResponseReplay, GrindingReplay, GrindingSumcheckVerifier, PendingEof, ProofAcceptance,
+    VerifierGrinding, VerifierGrindingChannel,
 };
 #[cfg(feature = "prover")]
-pub use transcript_grinding::{GrindingSumcheckProver, ProverGrinding};
+pub use transcript_grinding::{GrindingSumcheckProver, ProverGrinding, ProverGrindingChannel};
 
 #[cfg(test)]
 mod schedule_tests;

@@ -50,7 +50,8 @@ impl<E: Field> SetupQuery<E> {
                         group.role_dims().d_d(),
                         plan.d_rows() != 0
                             && plan.d_physical_cols() != 0
-                            && !group.d_tensors().is_empty(),
+                            && (!group.d_tensors().is_empty()
+                                || !group.d_randomness_tensors().is_empty()),
                     ),
                     (
                         group.role_dims().d_b(),
@@ -101,8 +102,8 @@ impl<E: Field> SetupQuery<E> {
                     .split_at_checked(bits)
                     .ok_or(AkitaError::InvalidProof)?;
                 vec![(
-                    EqPolynomial::evals(low)?,
-                    EqPolynomial::evals(high)?,
+                    eq_evals(low)?,
+                    eq_evals(high)?,
                     polynomial.field_len() / coefficient_len,
                 )]
             }

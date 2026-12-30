@@ -43,7 +43,7 @@ fn check_pages(basis: usize, width: u8, n: usize, tail_zero: bool) {
         })
         .collect::<Vec<_>>();
     let tau: Vec<_> = (0..bits).map(point).collect();
-    let mut eq = GruenSplitEq::new(&tau).unwrap();
+    let mut eq = gruen_split_eq(&tau, None).unwrap();
     let mut table = digits
         .iter()
         .map(|&d| F::from_i64(i64::from(d) * (i64::from(d) + 1)))
@@ -76,7 +76,7 @@ fn check_pages(basis: usize, width: u8, n: usize, tail_zero: bool) {
         );
         let r = point(round + bits);
         prover.ingest_challenge(round, r);
-        eq.bind(r);
+        eq.round_mut().unwrap().bind(r);
         table = table
             .chunks(2)
             .map(|v| v[0] + r * (v.get(1).copied().unwrap_or_else(F::zero) - v[0]))

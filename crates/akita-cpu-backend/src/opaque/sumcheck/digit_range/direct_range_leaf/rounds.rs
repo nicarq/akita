@@ -71,7 +71,10 @@ impl<E: Field + Ring + Unreduced + Fold> EqFactoredSumcheckInstanceProver<E>
     }
 
     fn current_tau(&self) -> E {
-        self.split_eq.current_tau()
+        self.split_eq
+            .round()
+            .expect("active direct-range round")
+            .coordinate()
     }
 
     fn compute_round_eq_factored(&mut self, round: usize, _claim: E) -> OmittedConstantPoly<E> {
@@ -112,7 +115,10 @@ impl<E: Field + Ring + Unreduced + Fold> LowBasisRangeCheckProver<E> {
         self.range_image = match storage {
             #[cfg(akita_gpu)]
             LowBasisRangeImageStorage::Gpu(prover) => {
-                self.split_eq.bind(r);
+                self.split_eq
+                    .round_mut()
+                    .expect("active stage-1 round")
+                    .bind(r);
                 prover.bind(round + 1, r, &self.split_eq, &mut self.cached_round_poly)?
             }
             LowBasisRangeImageStorage::OctetPrefix(prefix) => {
@@ -148,7 +154,10 @@ impl<E: Field + Ring + Unreduced + Fold> LowBasisRangeCheckProver<E> {
         current: RoundKernel,
         next: RoundKernel,
     ) -> Vec<E> {
-        self.split_eq.bind(r);
+        self.split_eq
+            .round_mut()
+            .expect("active direct-range round")
+            .bind(r);
         let fuse_next_live_prefix =
             current == RoundKernel::LivePrefix && next == RoundKernel::LivePrefix;
         if fuse_next_live_prefix {

@@ -85,7 +85,10 @@ impl<E: Field + Ring + Unreduced + 'static> RelationRoundState<E> {
         next_alpha_factor: &[E],
         challenge: E,
     ) -> (Vec<E>, NormRoundTerms<'_, E>, RoundMessage<E>) {
-        let recovery = self.split_eq.prepare_linear_q_recovery();
+        let recovery = self
+            .split_eq
+            .round()
+            .and_then(|round| round.prepare_linear_q_recovery());
         let (output, norm, relation) = if recovery.is_some() {
             self.fuse_folded_coefficients_with::<true>(
                 folded_witness,
@@ -113,7 +116,10 @@ impl<E: Field + Ring + Unreduced + 'static> RelationRoundState<E> {
         folded_witness: &[E],
         challenge: E,
     ) -> (Vec<E>, NormRoundTerms<'_, E>) {
-        let recovery = self.split_eq.prepare_linear_q_recovery();
+        let recovery = self
+            .split_eq
+            .round()
+            .and_then(|round| round.prepare_linear_q_recovery());
         let (output, norm) = if recovery.is_some() {
             self.fold_norm_rows::<true>(folded_witness, challenge)
         } else {
@@ -130,7 +136,7 @@ impl<E: Field + Ring + Unreduced + 'static> RelationRoundState<E> {
         debug_assert!(self.in_coefficient_round());
         debug_assert!(self.current_coefficient_width() >= 2);
         debug_assert!(folded_witness.len().is_multiple_of(4));
-        let (e_first, e_second) = self.split_eq.remaining_eq_tables();
+        let (e_first, e_second) = (self.split_eq.e_in_current(), self.split_eq.e_out_current());
         let mut output = vec![E::zero(); folded_witness.len() / 2];
         let row_len = 2 * e_first.len();
         let fold = |mut total: FieldNorm<E, SKIP_LINEAR>, (row, out): (usize, &mut [E])| {
@@ -180,7 +186,7 @@ impl<E: Field + Ring + Unreduced + 'static> RelationRoundState<E> {
         debug_assert_eq!(next_alpha_factor.len(), next_coeff_count);
         debug_assert_eq!(folded_witness.len(), self.live_lane_count * old_coeff_count);
 
-        let (e_first, e_second) = self.split_eq.remaining_eq_tables();
+        let (e_first, e_second) = (self.split_eq.e_in_current(), self.split_eq.e_out_current());
         let first_bits = e_first.len().trailing_zeros() as usize;
         let next_coefficient_half = next_coeff_count / 2;
         let block_size = e_first.len().min(next_coefficient_half);

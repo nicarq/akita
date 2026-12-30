@@ -14,7 +14,7 @@ use crate::sources::block_digits::{
 use crate::sources::field_runs::RunDigits;
 use crate::sources::packed_digits::PackedSignedDigitView;
 use crate::sources::poly_helpers::SignedDigitBasis;
-use crate::sources::signed_blocks::{Decoded, I16Slice, I8Slice, SignedBlockDigits};
+use crate::sources::signed_blocks::{Decoded, I16Slice, I32Slice, I8Slice, SignedBlockDigits};
 use crate::validation::signed_digit_kernel_for_setup;
 use akita_algebra::ring::cyclotomic::BalancedDecomposePow2Params;
 use akita_algebra::CyclotomicRing;
@@ -420,6 +420,7 @@ impl<F: Field, E> CpuBackend<F, E> {
         match blocks.values {
             SignedValues::I8(values) => commit!(I8Slice(values)),
             SignedValues::I16(values) => commit!(I16Slice(values)),
+            SignedValues::I32(values) => commit!(I32Slice(values)),
             SignedValues::DecodedI8(decoder) => commit!(Decoded(decoder)),
         }
     }

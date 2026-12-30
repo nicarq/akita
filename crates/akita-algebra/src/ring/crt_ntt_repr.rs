@@ -1,5 +1,9 @@
 //! CRT+NTT-domain representation of cyclotomic ring elements.
 
+mod constant_time;
+mod radix_sum;
+pub use radix_sum::{RADIX_SUM_BITS, RADIX_SUM_PLANES};
+
 use std::array::from_fn;
 
 use crate::ntt::butterfly::NttTwiddles;
@@ -44,6 +48,7 @@ pub struct CrtNttParamSet<W: PrimeWidth, const K: usize, const D: usize> {
     pub garner: GarnerData<K>,
     /// Per-prime constants for reducing field coefficients into residues.
     field_scales: [FieldLimbScales; K],
+    radix_crt: radix_sum::RadixCrt<W, K, D>,
     /// Host arithmetic kernels selected when this parameter set was prepared.
     kernel_plan: NttKernelPlan,
 }
@@ -117,11 +122,13 @@ impl<W: PrimeWidth, const K: usize, const D: usize> CrtNttParamSet<W, K, D> {
             .try_into()
             .expect("one twiddle table per prime");
         let garner = GarnerData::compute(&primes);
+        let radix_crt = radix_sum::RadixCrt::new(garner.moduli());
         Self {
             primes,
             twiddles,
             garner,
             field_scales: primes.map(FieldLimbScales::new),
+            radix_crt,
             kernel_plan: NttKernelPlan::detect::<W>(),
         }
     }

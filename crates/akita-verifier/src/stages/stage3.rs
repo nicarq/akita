@@ -1,12 +1,13 @@
 //! Verifier for the setup-product sumcheck — the verifier counterpart to the
 //! prover-side `AkitaStage3Prover`.
 
+use crate::claims::{ClaimReplay, SumcheckFormat, SumcheckInstance};
 use crate::fold::FoldSetup;
 use crate::stages::ring_switch::RingSwitchVerifyOutput;
 #[cfg(test)]
-use akita_algebra::eq_poly::{EqPolynomial, SplitEqEvals};
-#[cfg(test)]
 use akita_algebra::row_batch::WeightedRowBatch;
+#[cfg(test)]
+use akita_algebra::{eq_evals, tensor_eq_table, EQ_TABLE_BUDGET};
 use akita_error::AkitaError;
 use akita_params::{CommittedGroupParams, SETUP_SUMCHECK_DEGREE};
 use akita_serialization::AkitaSerialize;
@@ -15,7 +16,7 @@ use akita_transcript::ChallengeCodec;
 use akita_types::AkitaExpandedSetup;
 use akita_types::{
     setup_claims::{SetupBatchStatement, SetupClaim, SetupPolynomialId, SetupQuery},
-    setup_prefix_coverage_eval_len, AkitaVerifierSetup, FpExtEncoding,
+    setup_prefix_coverage_eval_len, AkitaVerifierSetup, FpExtEncoding, GrindingReplay,
     PreparedCoefficientFunctional, PreparedRelationAddress,
 };
 #[cfg(test)]
@@ -30,11 +31,11 @@ pub(crate) struct SetupSumcheckReplay<E: Field> {
 }
 
 /// Check a setup sumcheck, leaving its setup evaluation to the successor.
-fn verify_setup_sumcheck<F, E>(
+fn verify_setup_sumcheck<F, E, G: ClaimReplay<F, E>>(
     statement: &SetupBatchStatement<E>,
     coefficients: &[E],
     claim: E,
-    grinding: &mut akita_types::VerifierGrinding<'_, '_>,
+    grinding: &mut G,
     level: u32,
 ) -> Result<SetupSumcheckReplay<E>, AkitaError>
 where
@@ -42,30 +43,28 @@ where
     E: ExtField<F> + ChallengeCodec,
 {
     let input = statement.input_claim(coefficients)?;
-    let mut channel = akita_types::GrindingSumcheckVerifier::<F, E>::new(
-        grinding,
+    // Public in both modes, as the prover sends them.
+    let (challenges, output_claim) = grinding.public_sumcheck(
         akita_params::SumcheckProtocol::Stage3,
         level,
         0,
-    );
-    let replay = akita_sumcheck::verify_sumcheck_rounds::<F, E, _>(
-        &mut channel,
-        0,
+        SumcheckInstance {
+            invocation: 0,
+            rounds: statement.polynomial().num_variables(),
+            degree: SETUP_SUMCHECK_DEGREE,
+            format: SumcheckFormat::Compressed,
+        },
         input,
-        akita_sumcheck::SumcheckShape::new(
-            statement.polynomial().num_variables(),
-            SETUP_SUMCHECK_DEGREE,
-        )?,
     )?;
     let value = akita_types::stage3_prefix_eval::<F, E, _>(grinding, level, E::zero())?;
-    let weight = statement.evaluate_weight(coefficients, &replay.challenges)?;
-    if replay.output_claim != value * weight {
+    let weight = statement.evaluate_weight(coefficients, &challenges)?;
+    if output_claim != value * weight {
         return Err(AkitaError::InvalidProof);
     }
     Ok(SetupSumcheckReplay {
         claim,
         setup_prefix_eval: value,
-        challenges: replay.challenges,
+        challenges,
     })
 }
 
@@ -74,12 +73,12 @@ where
 /// The setup contribution is evaluated at the Stage 2 point with its
 /// coefficient variables removed.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn verify_stage3<F, E>(
+pub(crate) fn verify_stage3<F, E, G: ClaimReplay<F, E>>(
     setup: &AkitaVerifierSetup<F>,
     rs: &RingSwitchVerifyOutput<E>,
     stage2_challenges: &[E],
     next_params: &CommittedGroupParams,
-    grinding: &mut akita_types::VerifierGrinding<'_, '_>,
+    grinding: &mut G,
     level: u32,
     fold_setup: &FoldSetup<'_, '_, E>,
 ) -> Result<SetupSumcheckReplay<E>, AkitaError>
@@ -137,7 +136,7 @@ where
         // transcript, so it needs no batch descriptor or random coefficient.
         (&singleton, unit_coefficient.as_slice(), claim)
     };
-    verify_setup_sumcheck::<F, E>(statement, coefficients, claim, grinding, level)
+    verify_setup_sumcheck::<F, E, _>(statement, coefficients, claim, grinding, level)
 }
 
 /// Resolve the planned setup-prefix slot in the verifier setup, check that it
@@ -146,12 +145,12 @@ where
 /// The coverage length returned by [`setup_prefix_coverage_eval_len`] is not
 /// needed: it equals the projection geometry's `setup_index_len` because the
 /// common base ring dimension is a power of two.
-fn bind_setup_prefix_slot<F>(
+fn bind_setup_prefix_slot<F, G: GrindingReplay>(
     setup: &AkitaVerifierSetup<F>,
     next_fold_level_params: &CommittedGroupParams,
     natural_field_len: usize,
     ring_d: usize,
-    grinding: &mut akita_types::VerifierGrinding<'_, '_>,
+    grinding: &mut G,
     level: u32,
 ) -> Result<(), AkitaError>
 where
@@ -188,7 +187,7 @@ fn ring_eq_table<E: Field, const D: usize>(rho_y: &[E]) -> Result<Vec<E>, AkitaE
     if rho_y.len() != D.trailing_zeros() as usize {
         return Err(AkitaError::InvalidProof);
     }
-    let eq_y = EqPolynomial::evals(rho_y)?;
+    let eq_y = eq_evals(rho_y)?;
     if eq_y.len() != D {
         return Err(AkitaError::InvalidSize {
             expected: D,
@@ -215,7 +214,7 @@ where
             "setup prefix is too small for selected verifier layout".into(),
         ));
     }
-    let eq_setup_idx = SplitEqEvals::new(rho_setup_idx)?;
+    let eq_setup_idx = tensor_eq_table(rho_setup_idx)?;
     if eq_setup_idx.len() != source_rows {
         return Err(AkitaError::InvalidSize {
             expected: source_rows,
@@ -235,7 +234,7 @@ where
     // `eq_y` and the setup-index equality; the scan is `O(source_rows · D)` and
     // is the dominant recursive-mode verifier cost, so evaluate it in parallel.
     let _span = tracing::info_span!("stage3_setup_mle_scan", source_rows).entered();
-    let inner_len = eq_setup_idx.in_len();
+    let inner_len = eq_setup_idx.e_in().len();
     let required_outer = source_rows.div_ceil(inner_len);
     cfg_fold_reduce!(
         0..required_outer,
@@ -249,7 +248,7 @@ where
                 .get(start..end)
                 .ok_or(AkitaError::InvalidProof)?;
             let inner_weights = eq_setup_idx
-                .e_in
+                .e_in()
                 .get(..entries.len())
                 .ok_or(AkitaError::InvalidProof)?;
             let mut inner = WeightedRowBatch::new(eq_y);
@@ -258,7 +257,7 @@ where
             }
             let inner = inner.finish();
             let outer_weight = eq_setup_idx
-                .e_out
+                .e_out()
                 .get(outer_idx)
                 .ok_or(AkitaError::InvalidProof)?;
             Ok(acc? + *outer_weight * inner)
@@ -303,7 +302,7 @@ mod tests {
         let rho_setup = (0..required.next_power_of_two().trailing_zeros() as usize)
             .map(|index| F::from_u64(201 + index as u64))
             .collect::<Vec<_>>();
-        let eq_setup = SplitEqEvals::new(&rho_setup).expect("setup equality");
+        let eq_setup = tensor_eq_table(&rho_setup).expect("setup equality");
         let rings = setup
             .shared_matrix()
             .ring_view::<RING_D>(1, setup_eval_len)
@@ -314,7 +313,9 @@ mod tests {
             .take(source_rows)
             .enumerate()
             .map(|(index, ring)| {
-                eq_setup.eval_at(index).expect("setup equality entry")
+                eq_setup
+                    .evaluate_index_in(index, EQ_TABLE_BUDGET)
+                    .expect("setup equality entry")
                     * MulBaseUnreduced::dot_base(&eq_y, ring.coefficients())
             })
             .sum::<F>();
@@ -416,7 +417,7 @@ mod tests {
                 let mut state = akita_transcript::new_verifier_channel(b"checked-stage3", &proof);
                 akita_transcript::bind_instance(&mut state, b"fixture").unwrap();
                 let mut verifier = VerifierGrinding::new(&mut state, &plan);
-                let result = verify_setup_sumcheck::<F, F>(
+                let result = verify_setup_sumcheck::<F, F, _>(
                     &statement,
                     &[coefficient],
                     value,

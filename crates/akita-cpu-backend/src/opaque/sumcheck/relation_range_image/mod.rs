@@ -80,12 +80,12 @@
 //! `  + w(r_stage2) * p(r_stage2)`
 //! `  + eq(tau1, EvaluationTrace_row_index) * w(r_stage2) * TraceWeight(r_stage2)`,
 //!
-//! exactly the oracle returned by `expected_output_claim()`. The prover fuses
+//! exactly the oracle whose weights `oracle_weights()` returns. The prover fuses
 //! the virtual, relation, and EvaluationTrace terms around the same local `w0` /
 //! `dw` scan so the witness-side work is shared.
 
 use akita_algebra::poly::trim_trailing_zeros;
-use akita_algebra::split_eq::{GruenSplitEq, PreparedLinearQRecovery};
+use akita_algebra::{gruen_split_eq, GruenSplitEqPolynomial, PreparedLinearRecovery};
 use akita_error::AkitaError;
 use akita_sumcheck::{
     fold_evals_in_place, reduce_signed_accum, CompactPairFoldLut, SumcheckInstanceProver,
@@ -133,12 +133,12 @@ enum Phase<E: Field> {
 
 enum NormRoundTerms<'a, E: Field> {
     Full([E; 3]),
-    SkipLinear([E; 2], PreparedLinearQRecovery<'a, E>),
+    SkipLinear([E; 2], PreparedLinearRecovery<'a, E>),
 }
 
 impl<'a, E: Field> NormRoundTerms<'a, E> {
     #[inline]
-    fn from_totals(totals: [E; 3], recovery: Option<PreparedLinearQRecovery<'a, E>>) -> Self {
+    fn from_totals(totals: [E; 3], recovery: Option<PreparedLinearRecovery<'a, E>>) -> Self {
         match recovery {
             Some(recovery) => Self::SkipLinear([totals[0], totals[2]], recovery),
             None => Self::Full(totals),
@@ -345,7 +345,7 @@ pub(crate) fn accumulate_relation_eval_coeffs_signed<E: Field + Unreduced>(
 /// The range-image term is pre-weighted by `batching_coeff` through `split_eq`, so
 /// the round polynomial is:
 /// `batching_coeff * virtual_round(t) + relation_round(t)`.
-pub(crate) struct RelationRangeImageProver<E: Field> {
+pub struct RelationRangeImageProver<E: Field> {
     phase: Phase<E>,
     state: RelationRoundState<E>,
 }
@@ -353,7 +353,7 @@ pub(crate) struct RelationRangeImageProver<E: Field> {
 /// Round kernels borrow this state independently of the installed phase.
 struct RelationRoundState<E: Field> {
     input_claim: E,
-    split_eq: GruenSplitEq<E>,
+    split_eq: GruenSplitEqPolynomial<E>,
 
     additional_relation_terms: Option<AdditionalRelationTerms<E>>,
     linear_terms: PreparedProverLinearTerms<E>,
@@ -389,7 +389,8 @@ mod wide_mass;
 pub(crate) use additional_terms::AdditionalRelationTerms;
 pub(crate) use coefficient_packing_terms::prepare_coefficient_packing_linear_terms;
 #[allow(unused_imports)]
-pub(crate) use evaluation_trace::{build_evaluation_trace_weights, PreparedProverLinearTerms};
+pub(crate) use evaluation_trace::build_evaluation_trace_weights;
+pub use evaluation_trace::PreparedProverLinearTerms;
 #[cfg(test)]
 pub(crate) use evaluation_trace::{
     StructuredLinearSegment, StructuredLinearTerm, StructuredLinearWeights,
@@ -397,7 +398,7 @@ pub(crate) use evaluation_trace::{
 use lane_product::LaneProduct;
 pub(crate) use prepared_linear_lane::PreparedLinearLane;
 use quotient_prefix::{CoefficientRelationMoments, CompactQuotientPrefix};
-pub(crate) use weight_oracle::{DenseRelationWeights, RelationWeightOracle};
+pub use weight_oracle::{DenseRelationWeights, RelationWeightOracle};
 
 impl<E: Field + Ring + Unreduced> RelationRangeImageProver<E> {
     #[cfg(test)]

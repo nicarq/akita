@@ -10,10 +10,13 @@ mod akita_small_field_e2e;
 #[path = "algebra/mod.rs"]
 mod algebra;
 mod backend_ownership;
+mod checked_advice_e2e;
 mod distributed_setup_offload_e2e;
 mod dynamic_backends;
 mod embedded_transcript;
 mod fold_linf;
+#[cfg(all(feature = "transcript-keccak", not(feature = "keccak256-digests")))]
+mod golden_proof_digests;
 mod primality;
 mod proof_stream_smoke;
 mod protocol_soundness;
